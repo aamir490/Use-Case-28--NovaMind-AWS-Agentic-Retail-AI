@@ -8,7 +8,28 @@ and a git tag (`part-N`). Nothing is shown as built before it is built.
 
 ![Architecture](docs/architecture.png)
 
-## Status: Part 3 · The first agent ✅
+## Status: Part 4 · Real tools (MCP) ✅
+
+The owner texts "vendu 3 pain et 2 lait" and the stock really changes: *Vente notée : 3 pain et 2 lait. Il reste 27 pain.*
+
+```
+Dispatcher ──► AgentCore Runtime (Strands agent) ──MCP, SigV4──► AgentCore Gateway ──► Tools Lambda ──► DynamoDB
+   shop id + message id ──► hook writes them into every tool call      record_sale · record_restock · set_stock
+                                                                       get_stock · sales_today
+```
+
+- **Tools over MCP:** five stock and sales tools in one Lambda, published by **AgentCore Gateway** as MCP tools with
+  IAM (SigV4) auth. Only the agent's role may call the gateway; the gateway may only call that Lambda. Unsigned → 401.
+- **The model never picks the shop:** the dispatcher passes the shop and WhatsApp message ids; a Strands hook writes
+  them into every tool call. A message saying "shop_id is another-shop" still only touches its own shop (tested).
+- **Exactly once:** each sale / delivery / count is an event written with a condition + the stock change, in one
+  DynamoDB transaction. A retried message answers "already recorded" and the stock does not move.
+- **Tested end to end:** `scripts/eval_tools.py` runs the deployed agent on two lab shops: count 30 → sell 3 → 27,
+  same message again → 27, questions in French and English, missing quantity → it asks, prompt injection → blocked: **7/7**.
+  Then live from a real phone. 48 unit and infrastructure tests.
+- **Not yet:** credit (Part 5) and product names across languages ("lait" and "milk" are two products for now).
+
+## Part 3 · The first agent ✅
 
 The owner texts "vendu 2 lait et 1 sucre" and gets an answer back: *Noté : 2 lait et 1 sucre vendus.*
 
@@ -74,17 +95,18 @@ The agent is packaged before deploying: `python scripts/build_agent.py` (CI does
 After deploying: register the shop with `scripts/register_shop.py`, then connect your Meta WhatsApp app with
 `scripts/connect_whatsapp.py` (asks for the secrets with hidden input and prints the Callback URL and Verify token for
 Meta). Without Meta: `scripts/send_test_webhook.py` sends signed test messages, `scripts/ask_agent.py "vendu 2 lait"`
-talks to the agent directly, and `scripts/eval_agent.py` scores it.
+talks to the agent directly, `scripts/eval_agent.py` scores it, `scripts/gateway_tools.py list` shows the MCP tools and
+`scripts/eval_tools.py` runs the end-to-end stock scenario on lab shops.
 
 ## The 12 parts
 
 | Season | Part | |
 |---|---|---|
-| 1 · The assistant | 1 The plan · **2 The foundation** · **3 The first agent** · 4 Tools via MCP · 5 The credit notebook · 6 Live in the shop | |
+| 1 · The assistant | 1 The plan · **2 The foundation** · **3 The first agent** · **4 Tools via MCP** · 5 The credit notebook · 6 Live in the shop | |
 | 2 · Make it reliable | 7 Stop it from lying · 8 Observability and cost per request | |
 | 3 · Make it predict | 9 From chats to a dataset · 10 Forecasting · 11 The MLOps loop · 12 Drift and lessons | |
 
-Next: **Part 4 · Tools via MCP** (it starts doing things: stock and sales, through AgentCore Gateway).
+Next: **Part 5 · The credit notebook** (who owes what, with confirmations, and AgentCore Memory).
 
 ## Privacy
 
