@@ -88,3 +88,11 @@ def test_tools_are_behind_an_iam_mcp_gateway(tpl):
     assert {x["Name"] for x in tools} == {"record_sale", "record_restock", "set_stock", "get_stock", "sales_today"}
     for x in tools:                                  # the system ids are never required from the model
         assert not {"shop_id", "message_id"} & set(x["InputSchema"].get("Required", []))
+
+
+def test_only_the_agent_may_call_the_gateway(tpl):
+    _, t = tpl
+    stmts = [s for p in t.find_resources("AWS::IAM::Policy").values() for s in p["Properties"]["PolicyDocument"]["Statement"]
+             if "bedrock-agentcore:InvokeGateway" in str(s["Action"])]
+    assert len(stmts) == 1
+    t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {"EnvironmentVariables": Match.object_like({"GATEWAY_URL": Match.any_value()})})

@@ -74,7 +74,9 @@ class FoundationStack(Stack):
             environment={"TABLE_NAME": table.table_name}, **common,
         )
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
-        agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code)   # Part 3: the first agent
+        agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code,   # Part 3: the first agent
+                             env={"GATEWAY_URL": gateway.url})                    # Part 4: its tools
+        gateway.allow(agent.role)                                               # only the agent may call the tools
 
         dispatcher = lambda_.Function(
             self, "Dispatcher", handler="dispatcher.handler.handler", timeout=Duration.seconds(60), log_group=log_group("Dispatcher"),

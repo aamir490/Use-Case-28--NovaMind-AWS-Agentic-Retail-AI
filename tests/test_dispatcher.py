@@ -76,7 +76,7 @@ def test_non_text_messages_are_stored_without_the_agent(aws, d):
 def test_failure_returns_it_and_everything_after_it(aws, d):
     calls = []
 
-    def flaky(shop_id, sender, text):
+    def flaky(shop_id, sender, text, message_id="", at=""):
         calls.append(text)
         if text == "B":
             raise RuntimeError("agent down")
@@ -98,3 +98,8 @@ def test_session_id_is_long_enough_and_hides_the_phone_number(aws):
         assert d.ask_agent("casa-01", "212600000000", "sold 1 milk") == UNDERSTOOD
     session = client.invoke_agent_runtime.call_args.kwargs["runtimeSessionId"]
     assert len(session) >= 33 and "212600000000" not in session
+
+
+def test_agent_gets_the_trusted_shop_and_message_ids(aws, d):
+    d.handler({"Records": [record(1, "wamid.A")]}, None)
+    assert d.agent_mock.call_args.args == ("casa-01", "212600000000", "sold 1 milk", "wamid.A", "2025-11-25T19:46:40Z")
