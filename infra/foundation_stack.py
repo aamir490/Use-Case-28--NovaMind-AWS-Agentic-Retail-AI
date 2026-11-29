@@ -17,6 +17,7 @@ from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
 from infra.agent_runtime import AgentRuntime
+from infra.gateway import ShopToolsGateway
 
 SRC = "src"
 
@@ -72,6 +73,7 @@ class FoundationStack(Stack):
             self, "Tools", handler="tools.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
         )
+        gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
         agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code)   # Part 3: the first agent
 
         dispatcher = lambda_.Function(
@@ -109,3 +111,4 @@ class FoundationStack(Stack):
         CfnOutput(self, "SecretArn", value=whatsapp.secret_arn)
         CfnOutput(self, "DLQUrl", value=dlq.queue_url)
         CfnOutput(self, "AgentRuntimeArn", value=agent.arn)
+        CfnOutput(self, "GatewayUrl", value=gateway.url)
