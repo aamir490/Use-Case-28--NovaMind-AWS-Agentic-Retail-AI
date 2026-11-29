@@ -46,13 +46,14 @@ def access_token() -> str | None:
     return token if token and token != "set-me" else None
 
 
-def ask_agent(shop_id: str, sender: str, text: str) -> dict:
-    """One message to the agent. Same session id per shop + sender, so a warm session is reused."""
+def ask_agent(shop_id: str, sender: str, text: str, message_id: str = "", at: str = "") -> dict:
+    """One message to the agent, with the trusted shop and message ids (the agent's tools may only touch these).
+    Same session id per shop + sender, so a warm session is reused."""
     global _agent
     _agent = _agent or boto3.client("bedrock-agentcore")
     session = hashlib.sha256(f"{shop_id}:{sender}".encode()).hexdigest()       # 64 chars, no phone number in it
     r = _agent.invoke_agent_runtime(agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"], runtimeSessionId=session,
-                                    payload=json.dumps({"text": text}).encode())
+                                    payload=json.dumps({"text": text, "shop_id": shop_id, "message_id": message_id, "at": at}).encode())
     return json.loads(r["response"].read())
 
 
@@ -78,7 +79,8 @@ def handle(item: dict) -> None:
     saved = table().get_item(Key=key).get("Item")
     if saved is None:
         text = (msg.get("text") or {}).get("body", "")
-        understood = ask_agent(item["shop_id"], msg.get("from", ""), text) if text.strip() else None
+        at = key["sk"].split("#")[1]                       # message time (ISO, from WhatsApp's timestamp)
+        understood = ask_agent(item["shop_id"], msg.get("from", ""), text, msg["id"], at) if text.strip() else None
         saved = {**key, "shop_id": item["shop_id"], "from": msg.get("from", ""), "type": msg.get("type", ""),
                  "text": text, "raw": json.dumps(msg),
                  "understood": json.dumps(understood, ensure_ascii=False) if understood else "",

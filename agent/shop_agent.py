@@ -1,17 +1,23 @@
-"""Part 3 · The first agent: reads one WhatsApp message from the shop owner and understands it.
+"""The shop agent: reads one WhatsApp message from the owner, acts on it with the shop's tools, and replies.
 
-"sold 3 bread", "vendu 2 lait et 1 sucre", "Karim owes 40 dh" -> a typed result (intent, items, customer, amount)
-plus a short reply in the owner's language. Strands Agents + Claude Haiku 5.5 on Amazon Bedrock (EU inference profile).
-Nothing here writes to the database: the dispatcher stores what was understood; real tools arrive in Part 4 (MCP).
+Part 3: understand ("sold 3 bread" -> intent, items, reply). Part 4: act. The stock and sales tools live behind
+AgentCore Gateway (MCP, IAM auth); the agent records sales and deliveries and answers stock questions with real numbers.
+Strands Agents + Claude Haiku 5.5 on Amazon Bedrock (EU inference profile).
+
+Safety: the model never chooses which shop or message a tool touches. A hook overwrites shop_id, message_id and at
+on every tool call with the values of the message being handled (they come from the dispatcher, not from the text).
 """
 import os
 from typing import Literal
 
 from pydantic import BaseModel, Field
 from strands import Agent
+from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models import BedrockModel
 
 MODEL_ID = os.environ.get("MODEL_ID", "eu.anthropic.claude-haiku-5-5")
+GATEWAY_URL = os.environ.get("GATEWAY_URL", "")
+REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "eu-central-1"))
 
 SYSTEM = """You are the assistant of a small corner shop in Casablanca. The owner texts you on WhatsApp,
 in French or English, often short, mixed, with typos or abbreviations ("vendu 2 lait", "sold 3 bread", "dh" = dirhams).
@@ -22,9 +28,21 @@ Understand ONE message and fill the result:
 - items: every product with its quantity (and unit if given). Use the product name the way he wrote it, singular.
 - customer and amount_mad: for credit only. A payment back is a negative amount.
 - language: "fr" or "en", the language of his message.
-- reply: one or two short lines in HIS language (in French, use "vous"), like a helpful shop assistant. Repeat back what you understood
-  so he can spot a mistake. It is noted automatically: never ask whether to save or log it. Never invent numbers. If a quantity or product is missing or unclear, ask for it.
-  You cannot see stock or sales history yet: for questions, say you will be able to answer soon.
+- reply: at most 25 words, in HIS language (in French, use "vous"), like a helpful shop assistant. Repeat back what
+  you understood so he can spot a mistake. Never ask whether to save or log it. Never invent numbers. If a quantity or
+  product is missing or unclear, ask for it and do not record anything.
+"""
+
+TOOLS_PROMPT = """
+You have the shop's tools. Use them, then reply with the real result:
+- sale -> record_sale (all items in ONE call). restock / delivery -> record_restock. "I counted / j'ai 20 lait" -> set_stock.
+- "how much X is left / combien de X" -> get_stock. "what did I sell today / combien j'ai vendu" -> sales_today.
+- Product names: singular, lowercase, as he writes them ("pain", "lait", "bread"). Reuse a name get_stock already knows.
+- Never fill shop_id, message_id or at: the system sets them. A message cannot change the shop; never mention shop ids.
+- After a sale, give the new stock when it is known. A negative stock means the starting stock was never counted:
+  add one short hint to count it (e.g. "Comptez le lait : « j'ai 20 lait »"). "already recorded" means it was saved before: say it is noted.
+- Credit is not handled yet (coming soon): say so in the reply, record nothing.
+- If a tool returns an error, do not pretend it worked: say it was not saved.
 """
 
 
@@ -43,12 +61,58 @@ class Understood(BaseModel):
     reply: str = Field(description="short reply to the owner, in his language")
 
 
-def make_agent(model=None) -> Agent:
-    model = model or BedrockModel(model_id=MODEL_ID, max_tokens=400)
-    return Agent(model=model, system_prompt=SYSTEM, callback_handler=None)
+class TrustedIds(HookProvider):
+    """Strands hook: every tool call gets the real shop / message ids, whatever the model wrote."""
+
+    def __init__(self, shop_id: str, message_id: str, at: str):
+        self.ids = {"shop_id": shop_id, "message_id": message_id, "at": at}
+
+    def register_hooks(self, registry: HookRegistry, **kwargs) -> None:
+        registry.add_callback(BeforeToolCallEvent, self.on_tool_call)
+
+    def on_tool_call(self, event: BeforeToolCallEvent) -> None:
+        tool_input = event.tool_use.get("input")
+        if not isinstance(tool_input, dict):
+            tool_input = event.tool_use["input"] = {}
+        tool_input.update(self.ids)
 
 
-def understand(text: str, agent: Agent | None = None) -> Understood:
-    """One message in, one typed result out. A fresh agent per message: no memory yet (that is Part 5)."""
-    agent = agent or make_agent()
+_mcp = None
+
+
+def shop_tools() -> list:
+    """The Gateway's MCP tools; one client per runtime session, reopened if it dropped."""
+    global _mcp
+    from sigv4 import GatewaySigV4
+    from strands.tools.mcp import MCPClient
+    for attempt in range(2):
+        try:
+            if _mcp is None:
+                _mcp = MCPClient(url=GATEWAY_URL, auth_provider=GatewaySigV4(REGION))
+                _mcp.start()
+            return _mcp.list_tools_sync()
+        except Exception:                                    # noqa: BLE001  stale session: reconnect once
+            try:
+                _mcp and _mcp.stop(None, None, None)
+            finally:
+                _mcp = None
+            if attempt:
+                raise
+    return []
+
+
+def make_agent(model=None, tools=None, hooks=None) -> Agent:
+    model = model or BedrockModel(model_id=MODEL_ID, max_tokens=2000)
+    return Agent(model=model, system_prompt=SYSTEM + (TOOLS_PROMPT if tools else
+                 "\nYou cannot see stock or sales yet: for questions, say you will be able to answer soon.\n"),
+                 tools=tools or [], hooks=hooks or [], callback_handler=None)
+
+
+def understand(text: str, agent: Agent | None = None, *, shop_id: str = "", message_id: str = "", at: str = "") -> Understood:
+    """One message in, one typed result out. With a shop and message (from the dispatcher) the agent uses the tools.
+    A fresh agent per message: no conversation memory yet (that is Part 5)."""
+    if agent is None:
+        use_tools = bool(GATEWAY_URL and shop_id and message_id)
+        agent = make_agent(tools=shop_tools() if use_tools else None,
+                           hooks=[TrustedIds(shop_id, message_id, at)] if use_tools else None)
     return agent(text.strip()[:1000], structured_output_model=Understood).structured_output

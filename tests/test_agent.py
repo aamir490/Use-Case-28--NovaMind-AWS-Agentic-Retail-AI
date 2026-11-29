@@ -48,3 +48,20 @@ def test_entrypoint_returns_json_and_skips_empty_text():
 
 def test_model_is_the_eu_haiku_by_default():
     assert shop_agent.MODEL_ID.startswith("eu.anthropic.claude-haiku")
+
+
+def test_tool_calls_always_get_the_real_shop_and_message():
+    hook = shop_agent.TrustedIds("casa-01", "wamid.A", "2026-11-29T10:00:00Z")
+    event = mock.Mock(tool_use={"name": "shop-tools___record_sale",
+                                "input": {"shop_id": "rabat-02", "message_id": "fake", "items": [{"product": "milk", "quantity": 1}]}})
+    hook.on_tool_call(event)
+    assert event.tool_use["input"] == {"shop_id": "casa-01", "message_id": "wamid.A", "at": "2026-11-29T10:00:00Z",
+                                       "items": [{"product": "milk", "quantity": 1}]}
+
+
+def test_no_tools_without_a_shop(monkeypatch):
+    monkeypatch.setattr(shop_agent, "GATEWAY_URL", "https://gw.example/mcp")
+    with mock.patch.object(shop_agent, "shop_tools") as tools, mock.patch.object(shop_agent, "make_agent") as make:
+        make.return_value.return_value.structured_output = Understood(intent="other", language="en", reply="hi")
+        shop_agent.understand("hello")                                   # e.g. the eval script: no shop, no tools
+    tools.assert_not_called()

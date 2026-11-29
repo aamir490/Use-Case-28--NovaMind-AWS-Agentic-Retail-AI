@@ -16,7 +16,7 @@ BASE_MODEL = "anthropic.claude-haiku-5-5*"
 
 
 class AgentRuntime(Construct):
-    def __init__(self, scope: Construct, cid: str, *, stage: str, code_dir: str) -> None:
+    def __init__(self, scope: Construct, cid: str, *, stage: str, code_dir: str, env: dict | None = None) -> None:
         super().__init__(scope, cid)
         if not os.path.isfile(os.path.join(code_dir, "main.py")):
             raise FileNotFoundError(f"{code_dir}/main.py missing: run `python scripts/build_agent.py` first")
@@ -50,7 +50,8 @@ class AgentRuntime(Construct):
                     entry_point=["main.py"], runtime="PYTHON_3_13")),
             network_configuration=agentcore.CfnRuntime.NetworkConfigurationProperty(network_mode="PUBLIC"),
             protocol_configuration="HTTP",
-            environment_variables={"MODEL_ID": MODEL_ID, "AWS_DEFAULT_REGION": region},
+            environment_variables={"MODEL_ID": MODEL_ID, "AWS_DEFAULT_REGION": region, **(env or {})},
         )
         self.runtime.node.add_dependency(role)
         self.arn = self.runtime.attr_agent_runtime_arn
+        self.role = role
