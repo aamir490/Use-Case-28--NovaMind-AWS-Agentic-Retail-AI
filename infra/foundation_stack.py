@@ -68,6 +68,10 @@ class FoundationStack(Stack):
             environment={"TABLE_NAME": table.table_name, "QUEUE_URL": inbox.queue_url, "SECRET_ID": whatsapp.secret_arn},
             **common,
         )
+        tools = lambda_.Function(                                             # Part 4: stock and sales tools
+            self, "Tools", handler="tools.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
+            environment={"TABLE_NAME": table.table_name}, **common,
+        )
         agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code)   # Part 3: the first agent
 
         dispatcher = lambda_.Function(
@@ -90,6 +94,8 @@ class FoundationStack(Stack):
         dispatcher.add_to_role_policy(iam.PolicyStatement(                     # may call this one agent, nothing else
             actions=["bedrock-agentcore:InvokeAgentRuntime"], resources=[agent.arn, f"{agent.arn}/*"]))
         whatsapp.grant_read(dispatcher)                                         # the WhatsApp token to reply
+        # tools: read and write shop rows only (stock + events, in transactions), no scans, no deletes
+        tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))
 
         api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
         hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)

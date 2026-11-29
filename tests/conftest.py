@@ -33,6 +33,8 @@ def aws():
         ingest.QUEUE_URL = q
         dispatcher._table = dispatcher._agent = dispatcher._secrets = None
         dispatcher._secret_cache.clear()
+        from tools import handler as tools
+        tools._table = None
         yield {"table": table, "queue": q}
 
 

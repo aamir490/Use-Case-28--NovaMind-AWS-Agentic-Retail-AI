@@ -5,6 +5,8 @@
     PHONE#<phone_number_id> SHOP                       routing: which shop owns this WhatsApp number
     SHOP#<shop_id>          MSG#<iso time>#<wamid>     an inbound WhatsApp message (raw, for the ML lake later)
     DEDUP#<wamid>           DEDUP                      seen-message marker, expires after 7 days (TTL)
+    SHOP#<shop_id>          STOCK#<product>            current stock of one product (Part 4)
+    SHOP#<shop_id>          EVT#<day>#<wamid>#<kind>#<product>   one sale / restock / count, written once (Part 4)
 """
 
 DEDUP_TTL_SECONDS = 7 * 24 * 3600
@@ -24,3 +26,11 @@ def message(shop_id: str, iso_time: str, wamid: str) -> dict:
 
 def dedup(wamid: str) -> dict:
     return {"pk": f"DEDUP#{wamid}", "sk": "DEDUP"}
+
+
+def stock(shop_id: str, product: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"STOCK#{product}"}
+
+
+def event(shop_id: str, day: str, wamid: str, kind: str, product: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"EVT#{day}#{wamid}#{kind}#{product}"}

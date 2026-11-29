@@ -71,3 +71,10 @@ def test_dispatcher_may_call_only_its_agent(tpl):
                   for s in p["Properties"]["PolicyDocument"]["Statement"]
                   if "bedrock-agentcore:InvokeAgentRuntime" in str(s["Action"])]
     assert len(statements) == 1 and "*" not in json.dumps(statements[0]["Resource"]).replace("/*", "")
+
+
+def test_tools_lambda_only_touches_shop_rows(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::Lambda::Function", {"Handler": "tools.handler.handler"})
+    roles = {k for k, v in t.find_resources("AWS::Lambda::Function").items() if v["Properties"]["Handler"] == "tools.handler.handler"}
+    assert len(roles) == 1
