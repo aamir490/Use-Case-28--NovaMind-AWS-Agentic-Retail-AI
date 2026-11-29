@@ -78,3 +78,13 @@ def test_tools_lambda_only_touches_shop_rows(tpl):
     t.has_resource_properties("AWS::Lambda::Function", {"Handler": "tools.handler.handler"})
     roles = {k for k, v in t.find_resources("AWS::Lambda::Function").items() if v["Properties"]["Handler"] == "tools.handler.handler"}
     assert len(roles) == 1
+
+
+def test_tools_are_behind_an_iam_mcp_gateway(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"AuthorizerType": "AWS_IAM", "ProtocolType": "MCP"})
+    target = next(iter(t.find_resources("AWS::BedrockAgentCore::GatewayTarget").values()))["Properties"]
+    tools = target["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"]
+    assert {x["Name"] for x in tools} == {"record_sale", "record_restock", "set_stock", "get_stock", "sales_today"}
+    for x in tools:                                  # the system ids are never required from the model
+        assert not {"shop_id", "message_id"} & set(x["InputSchema"].get("Required", []))
