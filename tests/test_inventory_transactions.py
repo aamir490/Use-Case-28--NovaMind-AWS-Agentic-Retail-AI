@@ -9,6 +9,7 @@ from tools.handler import (
     IdempotencyConflictError,
     InsufficientStockError,
     InventoryTransactionError,
+    StaleLeaseError,
     _paise_from_ddb,
     apply_inventory_movement,
     normalize_movement_lines,
@@ -111,3 +112,20 @@ def test_transaction_rejects_more_than_twenty_five_lines_before_writing():
     lines = [{"sku": f"SKU-ITEM-{index:03d}", "quantity": 1} for index in range(26)]
     with pytest.raises(InventoryTransactionError, match="1 to 25"):
         normalize_movement_lines("RESTOCK", lines)
+
+
+def test_stale_fencing_epoch_cannot_commit_inventory_or_terminal_result(transaction_shop):
+    sku, command_id = "SKU-MILK-001", str(uuid4())
+    seed_catalog(transaction_shop, sku)
+    seed_inventory(transaction_shop, sku, 5)
+    transaction_shop.put_item(Item={**keys.command("casa-01", command_id), "command_id": command_id,
+                                     "status": "PROCESSING", "lease_epoch": 2,
+                                     "lease_expires_at": "2026-11-29T10:05:00Z", "result": None})
+    request = movement(command_id, "SALE", [{"sku": sku, "quantity": 1}])
+    request.update(lease_epoch=1, lease_checked_at="2026-11-29T10:01:00Z")
+
+    with pytest.raises(StaleLeaseError):
+        apply_inventory_movement(request)
+    assert quantity(transaction_shop, sku) == Decimal("5")
+    command = transaction_shop.get_item(Key=keys.command("casa-01", command_id))["Item"]
+    assert command["status"] == "PROCESSING" and command["lease_epoch"] == 2 and command["result"] is None

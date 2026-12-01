@@ -43,6 +43,10 @@ class IdempotencyConflictError(InventoryTransactionError):
     pass
 
 
+class StaleLeaseError(InventoryTransactionError):
+    pass
+
+
 def table():
     global _table
     if _table is None:
@@ -236,12 +240,24 @@ def apply_inventory_movement(args: dict) -> dict:
     request_hash = _request_hash(shop, kind, lines)
     command_key = keys.command(shop, command_id)
     existing = table().get_item(Key=command_key).get("Item")
+    lease_epoch = args.get("lease_epoch")
+    if lease_epoch is not None and (isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch < 1):
+        raise InventoryTransactionError("lease_epoch must be a positive integer")
     if existing:
-        if existing.get("request_hash") != request_hash:
-            raise IdempotencyConflictError("command_id conflicts with a different normalized payload")
-        return {**existing["result"], "idempotent": True}
+        if existing.get("status") in {"COMPLETED", "FAILED"} and existing.get("result") is not None:
+            if lease_epoch is None and existing.get("request_hash") != request_hash:
+                raise IdempotencyConflictError("command_id conflicts with a different normalized payload")
+            return {**existing["result"], "idempotent": True}
+        if lease_epoch is None:
+            if existing.get("request_hash") != request_hash:
+                raise IdempotencyConflictError("command_id conflicts with a different normalized payload")
+            return {**existing["result"], "idempotent": True}
+    elif lease_epoch is not None:
+        raise StaleLeaseError("command lease does not exist")
 
     at = _occurred_at(args.get("occurred_at"))
+    lease_checked_at = (_occurred_at(args.get("lease_checked_at")) if args.get("lease_checked_at") else
+                        datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"))
     day = shop_day(shop, at)
     catalog = _catalog_for_lines(shop, lines)
     transactions: list[dict] = []
@@ -268,10 +284,19 @@ def apply_inventory_movement(args: dict) -> dict:
                                           sum((_integer_paise(catalog[line["sku"]]["unit_price_paise" if kind == "SALE" else "unit_cost_paise"], line["quantity"])
                                                for line in lines), Decimal(0)) if kind != "COUNT_ADJUSTMENT" else None, at))
     result = {"command_id": command_id, "kind": kind, "day": day, "lines": result_lines}
-    transactions.append({"Put": {"TableName": table().name,
-                                   "Item": {**command_key, "command_id": command_id, "request_hash": request_hash,
-                                            "status": "COMPLETED", "result": result, "completed_at": at},
-                                   "ConditionExpression": "attribute_not_exists(sk)"}})
+    if lease_epoch is None:
+        transactions.append({"Put": {"TableName": table().name,
+                                      "Item": {**command_key, "command_id": command_id, "request_hash": request_hash,
+                                               "status": "COMPLETED", "result": result, "completed_at": at},
+                                      "ConditionExpression": "attribute_not_exists(sk)"}})
+    else:
+        transactions.append({"Update": {"TableName": table().name, "Key": command_key,
+                                         "UpdateExpression": "SET #status=:completed, #result=:result, completed_at=:at REMOVE GSI1PK, GSI1SK",
+                                         "ConditionExpression": "#status=:processing AND lease_epoch=:epoch AND lease_expires_at>=:now",
+                                         "ExpressionAttributeNames": {"#status": "status", "#result": "result"},
+                                         "ExpressionAttributeValues": {":completed": "COMPLETED", ":processing": "PROCESSING",
+                                                                        ":result": result, ":at": at, ":epoch": lease_epoch,
+                                                                        ":now": lease_checked_at}}})
     if len(transactions) > MAX_TRANSACTION_ACTIONS:
         raise InventoryTransactionError("transaction action limit exceeded")
     if len(json.dumps(_json_safe(transactions), separators=(",", ":")).encode()) > MAX_TRANSACTION_BYTES:
@@ -281,8 +306,12 @@ def apply_inventory_movement(args: dict) -> dict:
         client.transact_write_items(TransactItems=transactions, ClientRequestToken=command_id)
     except client.exceptions.TransactionCanceledException as error:
         existing = table().get_item(Key=command_key).get("Item")
-        if existing and existing.get("request_hash") == request_hash:
+        if existing and existing.get("status") in {"COMPLETED", "FAILED"} and existing.get("result") is not None:
             return {**existing["result"], "idempotent": True}
+        if lease_epoch is not None and (not existing or existing.get("status") != "PROCESSING" or
+                                        existing.get("lease_epoch") != lease_epoch or
+                                        existing.get("lease_expires_at", "") < lease_checked_at):
+            raise StaleLeaseError("stale or expired lease") from error
         if kind == "SALE":
             raise InsufficientStockError("insufficient stock") from error
         raise InventoryTransactionError("inventory transaction rejected") from error

@@ -8,6 +8,8 @@ from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_apigatewayv2_integrations as integrations
 from aws_cdk import aws_cloudwatch as cw
 from aws_cdk import aws_dynamodb as ddb
+from aws_cdk import aws_events as events
+from aws_cdk import aws_events_targets as event_targets
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as sources
@@ -33,6 +35,11 @@ class FoundationStack(Stack):
             sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
             billing=ddb.Billing.on_demand(),
             dynamo_stream=ddb.StreamViewType.NEW_IMAGE,
+            global_secondary_indexes=[ddb.GlobalSecondaryIndexPropsV2(
+                index_name="CommandStateIndex",
+                partition_key=ddb.Attribute(name="GSI1PK", type=ddb.AttributeType.STRING),
+                sort_key=ddb.Attribute(name="GSI1SK", type=ddb.AttributeType.STRING),
+            )],
             point_in_time_recovery_specification=ddb.PointInTimeRecoverySpecification(point_in_time_recovery_enabled=True),
             time_to_live_attribute="ttl",
             deletion_protection=prod,
@@ -93,6 +100,15 @@ class FoundationStack(Stack):
             table, starting_position=lambda_.StartingPosition.LATEST, batch_size=10,
             report_batch_item_failures=True, enabled=False,
         ))
+        command_reconciler = lambda_.Function(
+            self, "CommandReconciler", handler="commands.handler.reconcile", timeout=Duration.seconds(30),
+            log_group=log_group("CommandReconciler"),
+            environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
+        )
+        events.Rule(
+            self, "CommandReconciliationSchedule", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
+            targets=[event_targets.LambdaFunction(command_reconciler)],
+        )
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
         agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code,   # Part 3: the first agent
                              env={"GATEWAY_URL": gateway.url})                    # Part 4: its tools
@@ -122,6 +138,12 @@ class FoundationStack(Stack):
         tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))
         command_publisher.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
         command_queue.grant_send_messages(command_publisher)
+        command_reconciler.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
+        command_reconciler.add_to_role_policy(iam.PolicyStatement(
+            actions=["dynamodb:Query"], resources=[f"{table.table_arn}/index/CommandStateIndex"],
+            conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["RECON#*"]}},
+        ))
+        command_queue.grant_send_messages(command_reconciler)
 
         api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
         hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)

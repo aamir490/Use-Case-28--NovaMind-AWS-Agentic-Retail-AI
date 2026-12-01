@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import boto3
 import pytest
+from botocore.exceptions import ClientError
 
 from shared import keys
 
@@ -95,3 +96,85 @@ def test_command_is_durable_before_any_queue_delivery(command_aws):
     assert stored["command_id"] == command["command_id"]
     assert stored["status"] == "ACCEPTED" and stored["publish_state"] == "PENDING"
     assert messages == []
+
+
+def test_concurrent_claim_is_rejected_and_expired_lease_advances_epoch(command_aws):
+    commands, table, _queue = command_aws
+    token = str(uuid4())
+    create(commands, token)
+    table.update_item(Key=keys.command("casa-01", token),
+                      UpdateExpression="SET publish_state=:published",
+                      ExpressionAttributeValues={":published": "PUBLISHED"})
+
+    first = commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:00Z", lease_seconds=60)
+    with pytest.raises(ClientError):
+        commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:30Z", lease_seconds=60)
+    second = commands.acquire_lease("casa-01", token, now="2026-12-01T10:01:01Z", lease_seconds=60)
+    assert (first["lease_epoch"], second["lease_epoch"]) == (1, 2)
+
+
+def test_terminal_update_rejects_stale_worker_and_preserves_result(command_aws):
+    commands, table, _queue = command_aws
+    token = str(uuid4())
+    create(commands, token)
+    table.update_item(Key=keys.command("casa-01", token), UpdateExpression="SET publish_state=:published",
+                      ExpressionAttributeValues={":published": "PUBLISHED"})
+    lease = commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:00Z", lease_seconds=120)
+
+    with pytest.raises(ClientError):
+        commands.update_command("casa-01", token, status="COMPLETED", result={"ok": False},
+                                lease_epoch=lease["lease_epoch"] - 1, now="2026-12-01T10:01:00Z")
+    completed = commands.update_command("casa-01", token, status="COMPLETED", result={"ok": True},
+                                        lease_epoch=lease["lease_epoch"], now="2026-12-01T10:01:00Z")
+    with pytest.raises(ClientError):
+        commands.update_command("casa-01", token, status="FAILED", result={"ok": False},
+                                lease_epoch=lease["lease_epoch"], now="2026-12-01T10:01:01Z")
+    assert completed["result"] == table.get_item(Key=keys.command("casa-01", token))["Item"]["result"] == {"ok": True}
+
+
+@pytest.fixture
+def reconciliation_aws(aws):
+    from commands import handler as commands
+
+    table = boto3.resource("dynamodb").create_table(
+        TableName="command-reconciliation", BillingMode="PAY_PER_REQUEST",
+        KeySchema=[{"AttributeName": "pk", "KeyType": "HASH"}, {"AttributeName": "sk", "KeyType": "RANGE"}],
+        AttributeDefinitions=[{"AttributeName": "pk", "AttributeType": "S"}, {"AttributeName": "sk", "AttributeType": "S"},
+                              {"AttributeName": "GSI1PK", "AttributeType": "S"}, {"AttributeName": "GSI1SK", "AttributeType": "S"}],
+        GlobalSecondaryIndexes=[{"IndexName": commands.COMMAND_STATE_INDEX,
+                                 "KeySchema": [{"AttributeName": "GSI1PK", "KeyType": "HASH"},
+                                               {"AttributeName": "GSI1SK", "KeyType": "RANGE"}],
+                                 "Projection": {"ProjectionType": "ALL"}}])
+    commands._table = table
+    commands._sqs = mock.Mock()
+    os.environ["COMMAND_QUEUE_URL"] = aws["queue"]
+    return commands, table
+
+
+def test_reconciler_recovers_stream_expiry_once(reconciliation_aws):
+    commands, table = reconciliation_aws
+    token = str(uuid4())
+    table.put_item(Item={**keys.command("casa-01", token), "shop_id": "casa-01", "command_id": token,
+                         "status": "ACCEPTED", "publish_state": "PENDING", "reconcile_attempts": 0,
+                         "GSI1PK": "RECON#PUBLISH", "GSI1SK": f"2026-12-01T09:00:00Z#{token}"})
+
+    assert commands.reconcile({"now": "2026-12-01T10:00:00Z"}, None) == {"recovered": 1, "exhausted": 0}
+    assert commands.reconcile({"now": "2026-12-01T10:05:00Z"}, None) == {"recovered": 0, "exhausted": 0}
+    stored = table.get_item(Key=keys.command("casa-01", token))["Item"]
+    assert stored["publish_state"] == "PUBLISHED" and "GSI1PK" not in stored
+    assert commands._sqs.send_message.call_count == 1
+
+
+def test_reconciler_bounds_failures_and_protects_terminal_state(reconciliation_aws):
+    commands, table = reconciliation_aws
+    token = str(uuid4())
+    table.put_item(Item={**keys.command("casa-01", token), "shop_id": "casa-01", "command_id": token,
+                         "status": "PROCESSING", "publish_state": "PUBLISHED", "lease_epoch": 3,
+                         "reconcile_attempts": commands.MAX_RECONCILE_ATTEMPTS - 1,
+                         "GSI1PK": "RECON#LEASE", "GSI1SK": f"2026-12-01T09:00:00Z#{token}"})
+    commands._sqs.send_message.side_effect = RuntimeError("queue unavailable")
+
+    assert commands.reconcile({"now": "2026-12-01T10:00:00Z"}, None) == {"recovered": 0, "exhausted": 1}
+    stored = table.get_item(Key=keys.command("casa-01", token))["Item"]
+    assert stored["status"] == "FAILED" and stored["result"]["error"] == "RECONCILIATION_EXHAUSTED"
+    assert "GSI1PK" not in stored

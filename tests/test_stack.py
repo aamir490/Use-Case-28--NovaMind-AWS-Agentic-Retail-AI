@@ -27,6 +27,11 @@ def test_table_has_backups_and_ttl(tpl):
     t.has_resource_properties("AWS::DynamoDB::GlobalTable", {
         "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": True},
         "StreamSpecification": {"StreamViewType": "NEW_IMAGE"},
+        "GlobalSecondaryIndexes": [Match.object_like({
+            "IndexName": "CommandStateIndex",
+            "KeySchema": [{"AttributeName": "GSI1PK", "KeyType": "HASH"},
+                          {"AttributeName": "GSI1SK", "KeyType": "RANGE"}],
+        })],
         "Replicas": [Match.object_like({"PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
                                         "DeletionProtectionEnabled": stage == "prod"})]})
 
@@ -86,6 +91,35 @@ def test_command_publisher_has_narrow_table_and_queue_permissions(tpl):
     assert len(updates) == 1 and "SHOP#*" in str(updates[0]["Condition"])
     assert len(sends) == 1 and sends[0]["Resource"] != "*"
     assert len(stream_reads) == 1 and stream_reads[0]["Resource"] != "*"
+
+
+def test_reconciliation_schedule_is_five_minutes_and_disabled(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::Lambda::Function", {
+        "Handler": "commands.handler.reconcile",
+        "Environment": {"Variables": Match.object_like({
+            "TABLE_NAME": Match.any_value(), "COMMAND_QUEUE_URL": Match.any_value()})},
+    })
+    t.has_resource_properties("AWS::Events::Rule", {
+        "State": "DISABLED", "ScheduleExpression": "rate(5 minutes)",
+        "Targets": [Match.object_like({"Arn": Match.any_value()})],
+    })
+
+
+def test_reconciler_queries_only_recovery_index_and_sends_to_command_queue(tpl):
+    _, t = tpl
+    reconciler = next(resource for resource in t.find_resources("AWS::Lambda::Function").values()
+                      if resource["Properties"]["Handler"] == "commands.handler.reconcile")
+    role_id = reconciler["Properties"]["Role"]["Fn::GetAtt"][0]
+    policies = [policy for policy in t.find_resources("AWS::IAM::Policy").values()
+                if {"Ref": role_id} in policy["Properties"]["Roles"]]
+    statements = [statement for policy in policies
+                  for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
+    queries = [statement for statement in statements if "dynamodb:Query" in str(statement["Action"])]
+    sends = [statement for statement in statements if "sqs:SendMessage" in str(statement["Action"])]
+    assert len(queries) == 1 and "CommandStateIndex" in str(queries[0]["Resource"])
+    assert "RECON#*" in str(queries[0]["Condition"])
+    assert len(sends) == 1 and sends[0]["Resource"] != "*"
 
 
 def test_dispatcher_reports_partial_batch_failures(tpl):
