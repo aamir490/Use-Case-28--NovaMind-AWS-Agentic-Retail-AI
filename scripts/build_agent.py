@@ -17,9 +17,11 @@ OUT = os.path.join(ROOT, "build", "agent")
 def main():
     shutil.rmtree(OUT, ignore_errors=True)
     os.makedirs(OUT)
-    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--target", OUT, "--platform", "manylinux2014_aarch64",
-                    "--implementation", "cp", "--python-version", "3.13", "--only-binary=:all:", "--upgrade",
-                    "-r", os.path.join(ROOT, "agent", "requirements.txt")], check=True)
+    uv = (os.environ.get("UV") or shutil.which("uv") or
+          os.path.join(os.path.dirname(sys.executable), "uv.exe" if os.name == "nt" else "uv"))
+    subprocess.run([uv, "pip", "install", "-q", "--target", OUT, "--python-platform", "aarch64-manylinux2014",
+                    "--python-version", "3.13", "--only-binary=:all:", "--require-hashes",
+                    "-r", os.path.join(ROOT, "agent", "requirements.lock")], check=True)
     for name in os.listdir(os.path.join(ROOT, "agent")):
         if name.endswith(".py"):
             shutil.copy(os.path.join(ROOT, "agent", name), OUT)

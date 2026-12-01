@@ -9,9 +9,11 @@ jobs:
       - uses: actions/checkout@v5
       - uses: actions/setup-python@v6
         with: { python-version: "3.13" }
+      - uses: astral-sh/setup-uv@v7
+        with: { version: "0.13.10" }
       - uses: actions/setup-node@v5
         with: { node-version: "22" }
-      - run: pip install -e ".[dev]"
-      - run: pytest -q
-      - run: python scripts/build_agent.py
+      - run: uv sync --locked --extra dev
+      - run: uv run --locked pytest -q
+      - run: uv run --locked python scripts/build_agent.py
       - run: npx -y aws-cdk@2.1149.0 synth -q

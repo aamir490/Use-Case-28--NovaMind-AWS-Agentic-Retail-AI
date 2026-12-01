@@ -2,12 +2,35 @@
 name = "corner-shop-ai"
 version = "0.3.0"
 description = "Production AI assistant for a real corner shop, built in public (Oz builds AI). Part 3: the first agent."
-requires-python = ">=3.11"
-dependencies = ["aws-cdk-lib>=2.220", "constructs>=10.4"]
+requires-python = ">=3.13,<3.14"
+dependencies = [
+    "aws-cdk-lib==2.278.0",
+    "constructs==10.8.1",
+]
 
 [project.optional-dependencies]
-agent = ["strands-agents>=1.67", "bedrock-agentcore>=1.28"]
-dev = ["pytest>=8", "boto3>=1.40", "moto[dynamodb,sqs,secretsmanager]>=5.1", "strands-agents>=1.67", "bedrock-agentcore>=1.28"]
+agent = [
+    "bedrock-agentcore==1.29.0",
+    "boto3==1.44.16",
+    "httpx==0.29.0",
+    "pydantic==2.14.4",
+    "strands-agents==1.68.0",
+    "tzdata==2026.6",
+]
+dev = [
+    "bedrock-agentcore==1.29.0",
+    "boto3==1.44.16",
+    "httpx==0.29.0",
+    "moto[dynamodb,sqs,secretsmanager]==5.2.6",
+    "pydantic==2.14.4",
+    "pytest==9.2.0",
+    "strands-agents==1.68.0",
+    "tzdata==2026.6",
+    "uv==0.13.10",
+]
+
+[tool.uv]
+package = false
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
