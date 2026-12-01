@@ -118,3 +118,19 @@ def test_api_rejects_unverified_or_malformed_requests(api):
     assert handler.handler(bad_token, context=None)["statusCode"] == 403
     assert handler.handler(event("POST /v1/shops/{shop_id}/commands", shop="casa-01", body="{}",
                                  headers={"idempotency-key": "not-a-uuid"}), context=None)["statusCode"] == 400
+
+
+def test_viewer_can_submit_question_but_cannot_submit_mutation(api):
+    handler, table = api
+    table.put_item(Item={**keys.membership("user-01", "casa-01"), "state": "ACTIVE", "role": "viewer"})
+    response = handler.handler(event("POST /v1/shops/{shop_id}/questions", shop="casa-01",
+                                     body=json.dumps({"text": "How much milk?"}),
+                                     headers={"idempotency-key": str(uuid4())}), None)
+    assert response["statusCode"] == 202
+    command = table.get_item(Key=keys.command("casa-01", body(response)["command_id"]))["Item"]
+    assert command["status"] == "ACCEPTED" and command["actor_sub"] == "user-01"
+    assert command["request"] == {"kind": "QUESTION", "text": "How much milk?"}
+    response = handler.handler(event("POST /v1/shops/{shop_id}/commands", shop="casa-01",
+                                     body=json.dumps({"request": {"kind": "RESTOCK", "lines": [{"sku": "SKU-MILK-001", "quantity": 1}]}}),
+                                     headers={"idempotency-key": str(uuid4())}), None)
+    assert response["statusCode"] == 403

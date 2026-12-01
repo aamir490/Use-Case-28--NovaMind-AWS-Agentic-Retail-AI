@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -124,14 +125,14 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
                       "ConditionExpression": "attribute_not_exists(pk)"}},
             {"Put": {"TableName": table().name, "Item": idem_item,
                       "ConditionExpression": "attribute_not_exists(pk)"}},
-        ], ClientRequestToken=command_id)
+        ])
         return item
     except table().meta.client.exceptions.TransactionCanceledException:
-        prior = table().get_item(Key=idempotency).get("Item")
+        prior = table().get_item(Key=idempotency, ConsistentRead=True).get("Item")
         if prior:
             if prior.get("request_hash") != request_hash:
                 raise IdempotencyConflict("Idempotency-Key reused with a different request") from None
-            existing = table().get_item(Key=keys.command(shop_id, prior["command_id"])).get("Item")
+            existing = table().get_item(Key=keys.command(shop_id, prior["command_id"]), ConsistentRead=True).get("Item")
             if existing and existing.get("actor_sub") == actor_sub:
                 return existing
         raise
@@ -145,10 +146,10 @@ def confirm_command(shop_id: str, command_id: str, actor_sub: str, supplied_prop
     membership = authorize_shop(table(), actor_sub, shop_id, "inventory.write")
     _, now_text = _timestamp(now)
     key = keys.command(shop_id, command_id)
-    existing = table().get_item(Key=key).get("Item")
+    existing = table().get_item(Key=key, ConsistentRead=True).get("Item")
     if not existing or existing.get("actor_sub") != actor_sub or existing.get("proposal_hash") != supplied_proposal_hash:
         raise ConfirmationRejected("confirmation does not match command")
-    if existing.get("status") == "CONFIRMED":
+    if existing.get("status") in {"CONFIRMED", "PROCESSING", "COMPLETED", "FAILED"}:
         if existing.get("confirmed_proposal_hash") == supplied_proposal_hash:
             return existing
         raise ConfirmationRejected("confirmation does not match command")
@@ -170,14 +171,14 @@ def confirm_command(shop_id: str, command_id: str, actor_sub: str, supplied_prop
                                                       ":pending": "PENDING", ":not_requested": "NOT_REQUESTED",
                                                       ":actor": actor_sub, ":hash": supplied_proposal_hash, ":now": now_text,
                                                       ":publish": "RECON#PUBLISH", ":sort": f"{now_text}#{command_id}"}}},
-        ], ClientRequestToken=command_id)
+        ])
     except table().meta.client.exceptions.TransactionCanceledException:
-        existing = table().get_item(Key=key).get("Item")
-        if existing and existing.get("actor_sub") == actor_sub and existing.get("status") == "CONFIRMED" and \
+        existing = table().get_item(Key=key, ConsistentRead=True).get("Item")
+        if existing and existing.get("actor_sub") == actor_sub and existing.get("status") in {"CONFIRMED", "PROCESSING", "COMPLETED", "FAILED"} and \
                 existing.get("proposal_hash") == supplied_proposal_hash and existing.get("confirmed_proposal_hash") == supplied_proposal_hash:
             return existing
         raise ConfirmationRejected("confirmation is no longer valid") from None
-    return table().get_item(Key=key)["Item"]
+    return table().get_item(Key=key, ConsistentRead=True)["Item"]
 
 
 def acquire_lease(shop_id: str, command_id: str, *, now: str | None = None,
@@ -188,14 +189,14 @@ def acquire_lease(shop_id: str, command_id: str, *, now: str | None = None,
         Key=keys.command(shop_id, command_id),
         UpdateExpression=("SET #status=:processing, lease_epoch=if_not_exists(lease_epoch,:zero)+:one, "
                           "lease_expires_at=:expires, attempt_count=if_not_exists(attempt_count,:zero)+:one, "
-                          "updated_at=:now, GSI1PK=:lease, GSI1SK=:lease_key"),
+                          "updated_at=:now, GSI1PK=:lease, GSI1SK=:lease_key, execution_token=:token"),
         ConditionExpression=("attribute_exists(pk) AND publish_state=:published AND "
                              "(#status IN (:accepted,:confirmed) OR (#status=:processing AND lease_expires_at<:now))"),
         ExpressionAttributeNames={"#status": "status"},
         ExpressionAttributeValues={":processing": "PROCESSING", ":accepted": "ACCEPTED", ":confirmed": "CONFIRMED",
                                    ":published": "PUBLISHED", ":zero": 0, ":one": 1,
                                    ":expires": expires, ":now": now_text, ":lease": "RECON#LEASE",
-                                   ":lease_key": f"{expires}#{command_id}"},
+                                   ":lease_key": f"{expires}#{command_id}", ":token": secrets.token_hex(32)},
         ReturnValues="ALL_NEW")["Attributes"]
 
 
@@ -216,7 +217,7 @@ def update_command(shop_id: str, command_id: str, *, status: str, result=None, e
             values[":error"] = error_code
             names["#error"] = "error_code"
             setters.append("#error=:error")
-        remove = " REMOVE GSI1PK, GSI1SK"
+        remove = " REMOVE GSI1PK, GSI1SK, execution_token"
     if status in {"COMPLETED", "FAILED"} and lease_epoch is not None:
         condition = "attribute_exists(pk) AND #status=:processing AND lease_epoch=:epoch AND lease_expires_at>=:now"
         values.update({":processing": "PROCESSING", ":epoch": lease_epoch, ":now": now_text})
@@ -232,7 +233,7 @@ def update_command(shop_id: str, command_id: str, *, status: str, result=None, e
 
 
 def get_command(shop_id: str, command_id: str) -> dict | None:
-    return table().get_item(Key=keys.command(shop_id, command_id)).get("Item")
+    return table().get_item(Key=keys.command(shop_id, command_id), ConsistentRead=True).get("Item")
 
 
 def _send_command(shop_id: str, command_id: str) -> None:
@@ -256,79 +257,106 @@ def _due_commands(bucket: str, now_text: str) -> list[dict]:
             return items
 
 
-def _reschedule_or_fail(item: dict, moment: datetime, now_text: str) -> bool:
+def _conditional(error):
+    return error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException"
+
+
+def _publish(item, moment, now_text):
+    """Keep a recovery record until a worker claims the command."""
+    if item.get("status") not in {"ACCEPTED", "CONFIRMED"} or item.get("publish_state") != "PENDING":
+        return False
+    _send_command(item["shop_id"], item["command_id"])
+    due = (moment + timedelta(minutes=6)).isoformat().replace("+00:00", "Z")
+    table().update_item(
+        Key=keys.command(item["shop_id"], item["command_id"]),
+        UpdateExpression=("SET publish_state=:published, published_at=:now, GSI1PK=:dispatch, "
+                          "GSI1SK=:sort, next_attempt_at=:due, reconcile_attempts=:zero"),
+        ConditionExpression="publish_state=:pending AND #status IN (:accepted,:confirmed)",
+        ExpressionAttributeNames={"#status": "status"},
+        ExpressionAttributeValues={":published": "PUBLISHED", ":pending": "PENDING", ":now": now_text,
+                                   ":accepted": "ACCEPTED", ":confirmed": "CONFIRMED",
+                                   ":dispatch": "RECON#DISPATCH", ":sort": f"{due}#{item['command_id']}",
+                                   ":due": due, ":zero": 0})
+    return True
+
+
+def _reschedule_or_fail(item, moment, now_text, *, sent=False):
     attempts = int(item.get("reconcile_attempts", 0)) + 1
     key = keys.command(item["shop_id"], item["command_id"])
-    if attempts >= MAX_RECONCILE_ATTEMPTS:
-        table().update_item(
-            Key=key,
-            UpdateExpression="SET #status=:failed, #result=:result, reconcile_attempts=:attempts, updated_at=:now REMOVE GSI1PK, GSI1SK",
-            ConditionExpression="#status<>:completed AND #status<>:failed",
-            ExpressionAttributeNames={"#status": "status", "#result": "result"},
-            ExpressionAttributeValues={":failed": "FAILED", ":completed": "COMPLETED",
-                                       ":result": {"ok": False, "error": "RECONCILIATION_EXHAUSTED"},
-                                       ":attempts": attempts, ":now": now_text})
+    # Reject stale GSI snapshots if a worker has claimed/completed the command.
+    condition = "#status=:old AND GSI1PK=:bucket AND GSI1SK=:old_sort"
+    values = {":old": item["status"], ":bucket": item["GSI1PK"], ":old_sort": item["GSI1SK"],
+              ":attempts": attempts, ":now": now_text}
+    if attempts >= MAX_RECONCILE_ATTEMPTS and not sent:
+        values.update({":failed": "FAILED", ":result": {"ok": False, "error": "RECONCILIATION_EXHAUSTED"}})
+        table().update_item(Key=key, ConditionExpression=condition,
+                            UpdateExpression="SET #status=:failed, #result=:result, reconcile_attempts=:attempts, updated_at=:now REMOVE GSI1PK, GSI1SK, execution_token",
+                            ExpressionAttributeNames={"#status": "status", "#result": "result"},
+                            ExpressionAttributeValues=values)
         return False
-    next_at = (moment + timedelta(seconds=min(60 * (2 ** attempts), 900))).isoformat().replace("+00:00", "Z")
-    table().update_item(
-        Key=key,
-        UpdateExpression="SET reconcile_attempts=:attempts, next_attempt_at=:next, GSI1SK=:sort, updated_at=:now",
-        ConditionExpression="#status<>:completed AND #status<>:failed",
-        ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":attempts": attempts, ":next": next_at,
-                                   ":sort": f"{next_at}#{item['command_id']}", ":now": now_text,
-                                   ":completed": "COMPLETED", ":failed": "FAILED"})
+    delay = max(360, min(60 * (2 ** min(attempts, 5)), 900))
+    next_at = (moment + timedelta(seconds=delay)).isoformat().replace("+00:00", "Z")
+    values.update({":next": next_at, ":sort": f"{next_at}#{item['command_id']}"})
+    table().update_item(Key=key, ConditionExpression=condition,
+                        UpdateExpression="SET reconcile_attempts=:attempts, next_attempt_at=:next, GSI1SK=:sort, updated_at=:now",
+                        ExpressionAttributeNames={"#status": "status"}, ExpressionAttributeValues=values)
     return True
 
 
 def reconcile(event, context):
-    """Recover stream-expired publishes and expired leases; schedule is disabled by default."""
+    """Recover unpublished, unclaimed and lease-expired commands."""
     moment, now_text = _timestamp((event or {}).get("now"))
     recovered = exhausted = 0
-    for bucket in ("RECON#PUBLISH", "RECON#LEASE"):
-        for item in _due_commands(bucket, now_text):
+    for bucket in ("RECON#PUBLISH", "RECON#DISPATCH", "RECON#LEASE"):
+        for snapshot in _due_commands(bucket, now_text):
+            item = get_command(snapshot["shop_id"], snapshot["command_id"])
+            if not item or item.get("GSI1PK") != bucket or item.get("GSI1SK") != snapshot["GSI1SK"]:
+                continue
+            if item.get("status") in {"COMPLETED", "FAILED", "AWAITING_CONFIRMATION"}:
+                continue
             try:
-                _send_command(item["shop_id"], item["command_id"])
-                if bucket == "RECON#PUBLISH":
-                    table().update_item(
-                        Key=keys.command(item["shop_id"], item["command_id"]),
-                        UpdateExpression="SET publish_state=:published, published_at=:now REMOVE GSI1PK, GSI1SK",
-                        ConditionExpression="publish_state=:pending AND #status<>:completed AND #status<>:failed",
-                        ExpressionAttributeNames={"#status": "status"},
-                        ExpressionAttributeValues={":published": "PUBLISHED", ":pending": "PENDING", ":now": now_text,
-                                                   ":completed": "COMPLETED", ":failed": "FAILED"})
-                elif not _reschedule_or_fail(item, moment, now_text):
-                    exhausted += 1
-                recovered += 1
-            except ClientError as error:
-                if error.response.get("Error", {}).get("Code") == "ConditionalCheckFailedException":
+                if int(item.get("reconcile_attempts", 0)) >= MAX_RECONCILE_ATTEMPTS:
+                    if not _reschedule_or_fail(item, moment, now_text):
+                        exhausted += 1
+                elif bucket == "RECON#PUBLISH":
+                    recovered += int(_publish(item, moment, now_text))
+                else:
+                    _send_command(item["shop_id"], item["command_id"])
+                    _reschedule_or_fail(item, moment, now_text, sent=True)
+                    recovered += 1
+            except Exception as error:
+                if isinstance(error, ClientError) and _conditional(error):
                     continue
-                if not _reschedule_or_fail(item, moment, now_text):
-                    exhausted += 1
-            except Exception:
-                if not _reschedule_or_fail(item, moment, now_text):
-                    exhausted += 1
+                try:
+                    if not _reschedule_or_fail(item, moment, now_text):
+                        exhausted += 1
+                except ClientError as conflict:
+                    if not _conditional(conflict):
+                        raise
     return {"recovered": recovered, "exhausted": exhausted}
 
 
 def stream_publisher(event, context):
-    """Publish durable accepted or confirmed commands after SQS accepts."""
-    failures = []
+    """Only pending command images are publishable; use the stream sequence number on retry."""
     for record in event.get("Records", []):
         if record.get("eventName") not in {"INSERT", "MODIFY"}:
             continue
-        image = record.get("dynamodb", {}).get("NewImage") or {}
+        stream = record.get("dynamodb", {})
+        image = stream.get("NewImage") or {}
         if image.get("status", {}).get("S") not in {"ACCEPTED", "CONFIRMED"}:
             continue
-        command_id = image["command_id"]["S"]
-        shop_id = image["shop_id"]["S"]
+        if image.get("publish_state", {}).get("S") != "PENDING":
+            continue
+        if not image.get("command_id", {}).get("S") or not image.get("shop_id", {}).get("S"):
+            continue
         try:
-            _send_command(shop_id, command_id)
-            table().update_item(Key=keys.command(shop_id, command_id),
-                                UpdateExpression="SET publish_state=:sent, published_at=:at REMOVE GSI1PK, GSI1SK",
-                                ConditionExpression="publish_state=:pending",
-                                ExpressionAttributeValues={":sent": "PUBLISHED", ":pending": "PENDING",
-                                                           ":at": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")})
-        except Exception:
-            failures.append({"itemIdentifier": record.get("eventID", "")})
-    return {"batchItemFailures": failures}
+            item = get_command(image["shop_id"]["S"], image["command_id"]["S"])
+            if item:
+                moment, now_text = _timestamp()
+                _publish(item, moment, now_text)
+        except Exception as error:
+            if isinstance(error, ClientError) and _conditional(error):
+                continue
+            # Lambda expects the DynamoDB sequence number, not eventID.
+            return {"batchItemFailures": [{"itemIdentifier": stream["SequenceNumber"]}]}
+    return {"batchItemFailures": []}

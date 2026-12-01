@@ -116,3 +116,49 @@ def understand(text: str, agent: Agent | None = None, *, shop_id: str = "", mess
         agent = make_agent(tools=shop_tools() if use_tools else None,
                            hooks=[TrustedIds(shop_id, message_id, at)] if use_tools else None)
     return agent(text.strip()[:1000], structured_output_model=Understood).structured_output
+
+
+class RetailContext(HookProvider):
+    """Replace model-provided execution fields on every MCP invocation."""
+
+    def __init__(self, payload):
+        self.ids = {name: payload[name] for name in ("shop_id", "command_id", "lease_epoch", "execution_token")}
+
+    def register_hooks(self, registry: HookRegistry, **kwargs):
+        registry.add_callback(BeforeToolCallEvent, self.on_tool_call)
+
+    def on_tool_call(self, event: BeforeToolCallEvent):
+        tool_input = event.tool_use.get("input")
+        if not isinstance(tool_input, dict):
+            tool_input = event.tool_use["input"] = {}
+        tool_input.update(self.ids)
+
+
+class RetailAnswer(BaseModel):
+    reply: str = Field(description="Business answer based on retrieved data; explain missing evidence")
+
+
+def answer_retail(payload):
+    from mcp.client.streamable_http import streamablehttp_client
+    from sigv4 import GatewaySigV4
+    from strands.tools.mcp import MCPClient
+    text = payload.get("text")
+    if not isinstance(text, str) or not text.strip() or len(text) > 1000:
+        raise ValueError("invalid question")
+    hook = RetailContext(payload)
+    if not GATEWAY_URL:
+        raise ValueError("MCP gateway is not configured")
+    # Fresh client for each command; no cross-user conversational state.
+    client = MCPClient(lambda: streamablehttp_client(GATEWAY_URL, auth=GatewaySigV4(REGION)))
+    with client:
+        tools = [tool for tool in client.list_tools_sync()
+                 if tool.tool_name.split("___")[-1] in {"get_inventory", "get_sales_summary"}]
+        if not tools:
+            raise RuntimeError("no authorized tools available")
+        agent = Agent(model=BedrockModel(model_id=MODEL_ID, max_tokens=1000),
+                      system_prompt=("You are NovaMind retail BI. Read only. Use tools for facts, never invent stock or sales. "
+                                     "Report missing or truncated evidence. Money is INR paise; do not invent totals. "
+                                     "Do not reveal execution fields or tokens. Never claim to have changed inventory."),
+                      tools=tools, hooks=[hook], callback_handler=None)
+        result = agent(text.strip(), structured_output_model=RetailAnswer).structured_output
+        return result.model_dump()

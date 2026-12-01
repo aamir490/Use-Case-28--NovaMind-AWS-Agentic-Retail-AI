@@ -38,6 +38,25 @@ TOOLS = [
 ]
 
 
+RETAIL_SYSTEM = {name: S(type="string", description="Set by the trusted runtime. Leave empty.")
+                 for name in ("shop_id", "command_id", "lease_epoch", "execution_token")}
+
+
+def retail_tool(name, description, props, required=None):
+    return agentcore.CfnGatewayTarget.ToolDefinitionProperty(
+        name=name, description=description,
+        input_schema=S(type="object", properties={**RETAIL_SYSTEM, **props}, required=required or []))
+
+
+RETAIL_TOOLS = [
+    retail_tool("get_inventory", "Read current inventory; optionally select one exact SKU.",
+                {"sku": S(type="string", description="Optional SKU")}),
+    retail_tool("get_sales_summary", "Read daily sales totals in INR paise, up to 31 days.",
+                {"from_date": S(type="string", description="ISO date YYYY-MM-DD"),
+                 "to_date": S(type="string", description="ISO date YYYY-MM-DD")}, ["from_date", "to_date"]),
+]
+
+
 class ShopToolsGateway(Construct):
     def __init__(self, scope: Construct, cid: str, *, stage: str, tools_fn: lambda_.IFunction) -> None:
         super().__init__(scope, cid)
@@ -46,7 +65,7 @@ class ShopToolsGateway(Construct):
         self.gateway = agentcore.CfnGateway(
             self, "Gateway", name=f"corner-shop-tools-{stage}", role_arn=role.role_arn,
             authorizer_type="AWS_IAM", protocol_type="MCP",
-            description="Corner Shop AI: stock and sales tools over MCP")
+            description="NovaMind retail: authorized read-only inventory and sales over MCP")
         target = agentcore.CfnGatewayTarget(
             self, "ShopTools", gateway_identifier=self.gateway.attr_gateway_identifier, name="shop-tools",
             description="Stock and sales of one shop",
@@ -54,7 +73,7 @@ class ShopToolsGateway(Construct):
                 mcp=agentcore.CfnGatewayTarget.McpTargetConfigurationProperty(
                     lambda_=agentcore.CfnGatewayTarget.McpLambdaTargetConfigurationProperty(
                         lambda_arn=tools_fn.function_arn,
-                        tool_schema=agentcore.CfnGatewayTarget.ToolSchemaProperty(inline_payload=TOOLS)))),
+                        tool_schema=agentcore.CfnGatewayTarget.ToolSchemaProperty(inline_payload=RETAIL_TOOLS)))),
             credential_provider_configurations=[agentcore.CfnGatewayTarget.CredentialProviderConfigurationProperty(
                 credential_provider_type="GATEWAY_IAM_ROLE")])
         target.node.add_dependency(role)

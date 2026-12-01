@@ -136,7 +136,7 @@ class FoundationStack(Stack):
             **common,
         )
         tools = lambda_.Function(                                             # Part 4: stock and sales tools
-            self, "Tools", handler="tools.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
+            self, "Tools", handler="tools.handler.retail_handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
         )
         command_publisher = lambda_.Function(
@@ -167,36 +167,39 @@ class FoundationStack(Stack):
         )
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
         agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code,   # Part 3: the first agent
-                             env={"GATEWAY_URL": gateway.url})                    # Part 4: its tools
+                             env={"GATEWAY_URL": gateway.url, "RETAIL_ONLY": "true"})                    # Part 4: its tools
         gateway.allow(agent.role)                                               # only the agent may call the tools
 
         dispatcher = lambda_.Function(
-            self, "Dispatcher", handler="dispatcher.handler.handler", timeout=Duration.seconds(60), log_group=log_group("Dispatcher"),
-            environment={"TABLE_NAME": table.table_name, "AGENT_RUNTIME_ARN": agent.arn, "SECRET_ID": whatsapp.secret_arn},
+            self, "Dispatcher", handler="dispatcher.handler.command_handler", timeout=Duration.seconds(60), log_group=log_group("Dispatcher"),
+            environment={"TABLE_NAME": table.table_name, "AGENT_RUNTIME_ARN": agent.arn},
             **common,
         )
-        # ~5 s per message with the agent: small batches keep a batch well inside the 60 s timeout
-        dispatcher.add_event_source(sources.SqsEventSource(inbox, batch_size=5, report_batch_item_failures=True))
+        # One durable retail command per invocation; disabled until release validation.
+        dispatcher.add_event_source(sources.SqsEventSource(command_queue, batch_size=1, report_batch_item_failures=True, enabled=False))
 
         # least privilege: ingest reads routing + writes dedup markers, sends to the queue, reads the secret
-        def rows(actions, prefixes):
-            return iam.PolicyStatement(actions=actions, resources=[table.table_arn], conditions={
-                "ForAllValues:StringLike": {"dynamodb:LeadingKeys": [p + "*" for p in prefixes]}})
+        def rows(actions, prefixes, *, transaction=False):
+            conditions = {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [p + "*" for p in prefixes]}}
+            if transaction:
+                conditions["ForAnyValue:StringEquals"] = {"dynamodb:EnclosingOperation": ["TransactWriteItems"]}
+            return iam.PolicyStatement(actions=actions, resources=[table.table_arn], conditions=conditions)
         ingest.add_to_role_policy(rows(["dynamodb:GetItem"], ["PHONE#"]))      # routing lookup only
         ingest.add_to_role_policy(rows(["dynamodb:PutItem"], ["DEDUP#"]))      # dedup markers only
         inbox.grant_send_messages(ingest)
         whatsapp.grant_read(ingest)
-        dispatcher.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))  # shop rows only
+        dispatcher.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:UpdateItem"], ["SHOP#"]))
+        dispatcher.add_to_role_policy(rows(["dynamodb:PutItem"], ["SHOP#"], transaction=True))
+        dispatcher.add_to_role_policy(rows(["dynamodb:GetItem"], ["USER#"]))
+        dispatcher.add_to_role_policy(rows(["dynamodb:ConditionCheckItem"], ["USER#"], transaction=True))
         dispatcher.add_to_role_policy(iam.PolicyStatement(                     # may call this one agent, nothing else
             actions=["bedrock-agentcore:InvokeAgentRuntime"], resources=[agent.arn, f"{agent.arn}/*"]))
-        whatsapp.grant_read(dispatcher)                                         # the WhatsApp token to reply
-        # tools: read and write shop rows only (stock + events, in transactions), no scans, no deletes
-        tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))
+        # MCP tools are read-only. Confirmed writes are performed by the dispatcher.
+        tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query"], ["SHOP#"]))
         tools.add_to_role_policy(rows(["dynamodb:GetItem"], ["USER#"]))
-        tools.add_to_role_policy(rows(["dynamodb:TransactWriteItems"], ["SHOP#", "USER#"]))
-        command_publisher.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
+        command_publisher.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:UpdateItem"], ["SHOP#"]))
         command_queue.grant_send_messages(command_publisher)
-        command_reconciler.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
+        command_reconciler.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:UpdateItem"], ["SHOP#"]))
         command_reconciler.add_to_role_policy(iam.PolicyStatement(
             actions=["dynamodb:Query"], resources=[f"{table.table_arn}/index/CommandStateIndex"],
             conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["RECON#*"]}},
@@ -205,11 +208,11 @@ class FoundationStack(Stack):
         # The browser API can only resolve current memberships, read shop data,
         # and atomically create a durable command plus idempotency record.
         web_api.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query"], ["SHOP#", "USER#"]))
-        web_api.add_to_role_policy(rows(["dynamodb:TransactWriteItems"], ["SHOP#", "USER#"]))
+        web_api.add_to_role_policy(rows(["dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"], transaction=True))
+        web_api.add_to_role_policy(rows(["dynamodb:ConditionCheckItem"], ["USER#"], transaction=True))
 
-        api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
-        hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)
-        api.add_routes(path="/webhook", methods=[apigw.HttpMethod.GET, apigw.HttpMethod.POST], integration=hook)
+        api = apigw.HttpApi(self, "Webhook", description=f"NovaMind retail {stage} API")
+        # Legacy WhatsApp resources are retained temporarily but no public route is exposed.
         jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
             "SpaJwtAuthorizer",
             jwt_issuer=f"https://cognito-idp.{self.region}.amazonaws.com/{user_pool.user_pool_id}",
@@ -237,6 +240,11 @@ class FoundationStack(Stack):
             authorization_scopes=["novamind-retail-api/inventory.read"],
         )
         api.add_routes(
+            path="/v1/shops/{shop_id}/questions", methods=[apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("RetailQuestionIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.read"],
+        )
+        api.add_routes(
             path="/v1/shops/{shop_id}/commands", methods=[apigw.HttpMethod.POST],
             integration=integrations.HttpLambdaIntegration("CommandSubmissionIntegration", web_api), authorizer=jwt_authorizer,
             authorization_scopes=["novamind-retail-api/inventory.write"],
@@ -255,7 +263,7 @@ class FoundationStack(Stack):
         cw.Alarm(self, "DLQNotEmpty", metric=dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
                  threshold=1, evaluation_periods=1, alarm_description="A message failed 3 times: look at the DLQ")
 
-        CfnOutput(self, "WebhookUrl", value=f"{api.api_endpoint}/webhook")
+        CfnOutput(self, "ApiUrl", value=api.api_endpoint)
         CfnOutput(self, "TableName", value=table.table_name)
         CfnOutput(self, "SecretArn", value=whatsapp.secret_arn)
         CfnOutput(self, "DLQUrl", value=dlq.queue_url)

@@ -65,3 +65,21 @@ def test_no_tools_without_a_shop(monkeypatch):
         make.return_value.return_value.structured_output = Understood(intent="other", language="en", reply="hi")
         shop_agent.understand("hello")                                   # e.g. the eval script: no shop, no tools
     tools.assert_not_called()
+
+
+def test_retail_hook_overwrites_all_untrusted_execution_fields():
+    payload = {"shop_id": "casa-01", "command_id": "real", "lease_epoch": "2", "execution_token": "real-token"}
+    hook = shop_agent.RetailContext(payload)
+    event = mock.Mock(tool_use={"input": {"shop_id": "other", "command_id": "fake",
+                                        "lease_epoch": "1", "execution_token": "fake", "sku": "SKU-MILK-001"}})
+    hook.on_tool_call(event)
+    assert event.tool_use["input"] == {**payload, "sku": "SKU-MILK-001"}
+
+
+def test_deployed_runtime_rejects_legacy_mode(monkeypatch):
+    monkeypatch.setenv("RETAIL_ONLY", "true")
+    with pytest.raises(ValueError):
+        main.invoke({"text": "legacy"})
+    with mock.patch.object(main, "answer_retail", return_value={"reply": "ok"}) as answer:
+        assert main.invoke({"mode": "retail_question"}) == {"reply": "ok"}
+        answer.assert_called_once()

@@ -28,9 +28,9 @@ def create(commands, token, request=None):
 
 
 def stream_event(command, event_id="stream-1"):
-    return {"Records": [{"eventID": event_id, "eventName": "INSERT", "dynamodb": {"NewImage": {
+    return {"Records": [{"eventID": event_id, "eventName": "INSERT", "dynamodb": {"SequenceNumber": event_id, "NewImage": {
         "command_id": {"S": command["command_id"]}, "shop_id": {"S": command["shop_id"]},
-        "status": {"S": command["status"]}}}}]}
+        "status": {"S": command["status"]}, "publish_state": {"S": command["publish_state"]}}}}]}
 
 
 def test_publisher_failure_keeps_pending_command_and_retry_publishes(command_aws):
@@ -175,7 +175,7 @@ def test_reconciler_recovers_stream_expiry_once(reconciliation_aws):
     assert commands.reconcile({"now": "2026-12-01T10:00:00Z"}, None) == {"recovered": 1, "exhausted": 0}
     assert commands.reconcile({"now": "2026-12-01T10:05:00Z"}, None) == {"recovered": 0, "exhausted": 0}
     stored = table.get_item(Key=keys.command("casa-01", token))["Item"]
-    assert stored["publish_state"] == "PUBLISHED" and "GSI1PK" not in stored
+    assert stored["publish_state"] == "PUBLISHED" and stored["GSI1PK"] == "RECON#DISPATCH"
     assert commands._sqs.send_message.call_count == 1
 
 
@@ -192,3 +192,28 @@ def test_reconciler_bounds_failures_and_protects_terminal_state(reconciliation_a
     stored = table.get_item(Key=keys.command("casa-01", token))["Item"]
     assert stored["status"] == "FAILED" and stored["result"]["error"] == "RECONCILIATION_EXHAUSTED"
     assert "GSI1PK" not in stored
+
+
+def test_stream_publisher_ignores_published_updates_and_duplicate_images(command_aws):
+    commands, table, _ = command_aws
+    command = create(commands, str(uuid4()))
+    sender = mock.Mock()
+    commands._sqs = sender
+    assert commands.stream_publisher(stream_event(command), None) == {"batchItemFailures": []}
+    assert commands.stream_publisher(stream_event(command), None) == {"batchItemFailures": []}
+    stored = commands.get_command("casa-01", command["command_id"])
+    event = stream_event(stored)
+    event["Records"][0]["eventName"] = "MODIFY"
+    assert commands.stream_publisher(event, None) == {"batchItemFailures": []}
+    assert sender.send_message.call_count == 1
+
+
+def test_reconciler_retries_published_but_unclaimed_command(reconciliation_aws):
+    commands, table = reconciliation_aws
+    token = str(uuid4())
+    table.put_item(Item={**keys.command("casa-01", token), "shop_id": "casa-01", "command_id": token,
+                         "status": "ACCEPTED", "publish_state": "PUBLISHED", "reconcile_attempts": 0,
+                         "GSI1PK": "RECON#DISPATCH", "GSI1SK": f"2026-12-01T09:00:00Z#{token}"})
+    assert commands.reconcile({"now": "2026-12-01T10:00:00Z"}, None) == {"recovered": 1, "exhausted": 0}
+    assert commands.reconcile({"now": "2026-12-01T10:05:00Z"}, None) == {"recovered": 0, "exhausted": 0}
+    assert commands._sqs.send_message.call_count == 1

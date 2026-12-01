@@ -219,6 +219,16 @@ def handler(event, context):
             return _response(200, _inventory(actor_sub, shop_id, event))
         if route == "GET /v1/shops/{shop_id}/sales-summary":
             return _response(200, _sales_summary(actor_sub, shop_id, event))
+        if route == "POST /v1/shops/{shop_id}/questions":
+            authorize_shop(table(), actor_sub, shop_id, "inventory.read")
+            body = _body(event)
+            text = body.get("text")
+            if set(body) != {"text"} or not isinstance(text, str) or not text.strip() or len(text) > 1000:
+                raise ValueError("invalid question")
+            command = commands.create_command(shop_id=shop_id, actor_sub=actor_sub, role="ignored",
+                                              idempotency_key=_idempotency_key(event),
+                                              request={"kind": "QUESTION", "text": text.strip()})
+            return _response(202, {"command_id": command["command_id"], "status": command["status"]})
         if route == "POST /v1/shops/{shop_id}/commands":
             authorize_shop(table(), actor_sub, shop_id, "inventory.write")
             command = commands.create_command(shop_id=shop_id, actor_sub=actor_sub, role="ignored",

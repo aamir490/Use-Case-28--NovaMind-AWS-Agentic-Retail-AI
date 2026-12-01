@@ -112,3 +112,88 @@ def handler(event, context):
             # FIFO: this message AND everything after it go back to the queue, so order is kept
             return {"batchItemFailures": [{"itemIdentifier": r["messageId"]} for r in records[n:]]}
     return {"batchItemFailures": []}
+
+
+def _ask_retail(command):
+    """Only the dispatcher supplies execution context; the queue body carries IDs only."""
+    global _agent
+    _agent = _agent or boto3.client("bedrock-agentcore")
+    session = hashlib.sha256(f"{command['shop_id']}:{command['actor_sub']}".encode()).hexdigest()
+    payload = {"mode": "retail_question", "text": command["request"]["text"],
+               "shop_id": command["shop_id"], "command_id": command["command_id"],
+               "lease_epoch": str(command["lease_epoch"]), "execution_token": command["execution_token"]}
+    response = _agent.invoke_agent_runtime(agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"],
+                                           runtimeSessionId=session, contentType="application/json",
+                                           accept="application/json", payload=json.dumps(payload).encode())
+    result = json.loads(response["response"].read())
+    if not isinstance(result, dict) or not isinstance(result.get("reply"), str) or not result["reply"].strip():
+        raise ValueError("invalid agent response")
+    return {"reply": result["reply"].replace(command["execution_token"], "[redacted]")[:4000]}
+
+
+def handle_command(item):
+    from uuid import UUID
+    from botocore.exceptions import ClientError
+    from commands import handler as commands
+    from shared.auth import AuthorizationDenied, authorize_shop
+    from shared.catalog import validate_shop_id
+    from shared.mutations import MUTATION_KINDS
+    from tools import handler as tools
+
+    if not isinstance(item, dict) or set(item) != {"shop_id", "command_id"}:
+        raise ValueError("invalid queue envelope")
+    shop = validate_shop_id(item["shop_id"])
+    command_id = item["command_id"]
+    if not isinstance(command_id, str) or str(UUID(command_id)) != command_id:
+        raise ValueError("invalid command id")
+    existing = commands.get_command(shop, command_id)
+    if not existing:
+        raise ValueError("unknown command")
+    if existing["status"] in {"COMPLETED", "FAILED", "AWAITING_CONFIRMATION"}:
+        return
+    try:
+        command = commands.acquire_lease(shop, command_id)
+    except ClientError as error:
+        latest = commands.get_command(shop, command_id)
+        if error.response["Error"]["Code"] == "ConditionalCheckFailedException" and latest and latest["status"] in {"COMPLETED", "FAILED"}:
+            return
+        raise
+    epoch = int(command["lease_epoch"])
+    try:
+        kind = command["request"]["kind"]
+        if kind in MUTATION_KINDS:
+            authorize_shop(commands.table(), command["actor_sub"], shop, "inventory.write")
+            preview = command.get("proposal")
+            if not preview or not command.get("confirmed_at"):
+                raise tools.ConfirmationRequiredError("unconfirmed command")
+            # Deterministic execution: the LLM never chooses quantities, actor or mutation.
+            tools.apply_inventory_movement({"shop_id": shop, "command_id": command_id,
+                                            "kind": preview["kind"], "lines": preview["lines"],
+                                            "occurred_at": command["confirmed_at"], "lease_epoch": epoch})
+        elif kind == "QUESTION":
+            authorize_shop(commands.table(), command["actor_sub"], shop, "inventory.read")
+            result = _ask_retail(command)
+            authorize_shop(commands.table(), command["actor_sub"], shop, "inventory.read")
+            commands.update_command(shop, command_id, status="COMPLETED", result=result, lease_epoch=epoch)
+        else:
+            raise ValueError("unsupported command")
+    except tools.StaleLeaseError:
+        raise
+    except (AuthorizationDenied, tools.ConfirmationRequiredError, tools.InsufficientStockError) as error:
+        code = ("FORBIDDEN" if isinstance(error, AuthorizationDenied) else
+                "CONFIRMATION_REQUIRED" if isinstance(error, tools.ConfirmationRequiredError) else "INSUFFICIENT_STOCK")
+        commands.update_command(shop, command_id, status="FAILED", result={"ok": False, "error": code},
+                                error_code=code, lease_epoch=epoch)
+
+
+def command_handler(event, context):
+    """FIFO partial-batch retry preserves order; results are polled from DynamoDB."""
+    records = event.get("Records", [])
+    for index, record in enumerate(records):
+        try:
+            handle_command(json.loads(record["body"]))
+        except Exception:
+            # Never log request payload, tokens, model prompts or stack-local secrets.
+            log.warning("retail command delivery failed: %s", record.get("messageId"))
+            return {"batchItemFailures": [{"itemIdentifier": row["messageId"]} for row in records[index:]]}
+    return {"batchItemFailures": []}

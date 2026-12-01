@@ -44,7 +44,7 @@ def test_lambdas_only_touch_their_own_key_prefixes(tpl):
     assert ddb_statements, "expected DynamoDB statements"
     table_actions = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query",
                      "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:TransactGetItems",
-                     "dynamodb:TransactWriteItems"}
+                     "dynamodb:ConditionCheckItem"}
     for s in ddb_statements:
         actions = set(s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
         if actions & table_actions:
@@ -127,10 +127,10 @@ def test_dispatcher_reports_partial_batch_failures(tpl):
     t.has_resource_properties("AWS::Lambda::EventSourceMapping", {"FunctionResponseTypes": ["ReportBatchItemFailures"]})
 
 
-def test_webhook_route_exists(tpl):
+def test_legacy_webhook_is_not_exposed(tpl):
     _, t = tpl
-    t.has_resource_properties("AWS::ApiGatewayV2::Route", {"RouteKey": "POST /webhook"})
-    t.has_resource_properties("AWS::ApiGatewayV2::Route", {"RouteKey": "GET /webhook"})
+    routes = [r["Properties"]["RouteKey"] for r in t.find_resources("AWS::ApiGatewayV2::Route").values()]
+    assert "POST /webhook" not in routes and "GET /webhook" not in routes
 
 
 def test_spa_uses_a_public_code_grant_client_with_retail_scopes(tpl):
@@ -185,6 +185,7 @@ def test_web_api_routes_use_the_jwt_authorizer_and_minimum_scopes(tpl):
         "GET /v1/shops": "novamind-retail-api/shops.read",
         "GET /v1/shops/{shop_id}/inventory": "novamind-retail-api/inventory.read",
         "GET /v1/shops/{shop_id}/sales-summary": "novamind-retail-api/inventory.read",
+        "POST /v1/shops/{shop_id}/questions": "novamind-retail-api/inventory.read",
         "POST /v1/shops/{shop_id}/commands": "novamind-retail-api/inventory.write",
         "POST /v1/shops/{shop_id}/commands/{command_id}/confirm": "novamind-retail-api/inventory.write",
         "GET /v1/shops/{shop_id}/commands/{command_id}": "novamind-retail-api/inventory.read",
@@ -204,11 +205,15 @@ def test_web_api_has_only_scoped_dynamodb_permissions(tpl):
                   for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
     actions = {action for statement in statements for action in
                (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
-    assert actions >= {"dynamodb:GetItem", "dynamodb:Query", "dynamodb:TransactWriteItems"}
-    assert not actions & {"dynamodb:Scan", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"}
+    assert actions >= {"dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem",
+                       "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"}
+    assert not actions & {"dynamodb:Scan", "dynamodb:DeleteItem", "dynamodb:TransactWriteItems"}
     for statement in statements:
-        if any(action.startswith("dynamodb:") for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])):
-            assert all(prefix in str(statement["Condition"]) for prefix in ("SHOP#*", "USER#*"))
+        ops = set(statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])
+        if ops & {"dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:ConditionCheckItem"}:
+            assert "TransactWriteItems" in str(statement["Condition"]["ForAnyValue:StringEquals"]["dynamodb:EnclosingOperation"])
+            prefix = "USER#*" if "dynamodb:ConditionCheckItem" in ops else "SHOP#*"
+            assert statement["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == [prefix]
 
 
 def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
@@ -234,26 +239,44 @@ def test_dispatcher_may_call_only_its_agent(tpl):
 
 def test_tools_lambda_only_touches_shop_rows(tpl):
     _, t = tpl
-    t.has_resource_properties("AWS::Lambda::Function", {"Handler": "tools.handler.handler"})
-    roles = {k for k, v in t.find_resources("AWS::Lambda::Function").items() if v["Properties"]["Handler"] == "tools.handler.handler"}
+    t.has_resource_properties("AWS::Lambda::Function", {"Handler": "tools.handler.retail_handler"})
+    roles = {k for k, v in t.find_resources("AWS::Lambda::Function").items() if v["Properties"]["Handler"] == "tools.handler.retail_handler"}
     assert len(roles) == 1
 
 
-def test_tools_role_can_read_and_condition_check_membership_only(tpl):
-    _, t = tpl
+def _role_statements(t, handler):
     function = next(resource for resource in t.find_resources("AWS::Lambda::Function").values()
-                    if resource["Properties"]["Handler"] == "tools.handler.handler")
+                    if resource["Properties"]["Handler"] == handler)
     role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
-    policies = [policy for policy in t.find_resources("AWS::IAM::Policy").values()
-                if {"Ref": role_id} in policy["Properties"]["Roles"]]
-    statements = [statement for policy in policies
-                  for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
-    membership_reads = [statement for statement in statements if "dynamodb:GetItem" in str(statement["Action"])
-                        and "USER#*" in str(statement.get("Condition"))]
-    transactions = [statement for statement in statements if "dynamodb:TransactWriteItems" in str(statement["Action"])]
-    assert len(membership_reads) == 1
-    assert len(transactions) == 1 and all(prefix in str(transactions[0]["Condition"])
-                                          for prefix in ("SHOP#*", "USER#*"))
+    return [s for policy in t.find_resources("AWS::IAM::Policy").values()
+            if {"Ref": role_id} in policy["Properties"]["Roles"]
+            for s in policy["Properties"]["PolicyDocument"]["Statement"]]
+
+
+def test_mcp_role_is_read_only_and_can_check_current_membership(tpl):
+    _, t = tpl
+    statements = _role_statements(t, "tools.handler.retail_handler")
+    actions = {a for s in statements for a in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+               if a.startswith("dynamodb:")}
+    assert actions == {"dynamodb:GetItem", "dynamodb:Query"}
+    assert any("USER#*" in str(s.get("Condition")) for s in statements)
+
+
+def test_command_dispatcher_is_disabled_and_has_scoped_transaction_permissions(tpl):
+    _, t = tpl
+    functions = t.find_resources("AWS::Lambda::Function")
+    dispatch_id = next(i for i, r in functions.items() if r["Properties"]["Handler"] == "dispatcher.handler.command_handler")
+    mappings = t.find_resources("AWS::Lambda::EventSourceMapping")
+    assert len(mappings) == 2
+    dispatch_mapping = next(r["Properties"] for r in mappings.values() if dispatch_id in str(r["Properties"]["FunctionName"]))
+    assert dispatch_mapping["Enabled"] is False
+    assert dispatch_mapping["BatchSize"] == 1
+    assert dispatch_mapping["FunctionResponseTypes"] == ["ReportBatchItemFailures"]
+    assert "CommandQueue" in str(dispatch_mapping["EventSourceArn"])
+    statements = _role_statements(t, "dispatcher.handler.command_handler")
+    assert any("dynamodb:ConditionCheckItem" in str(s["Action"]) and "USER#*" in str(s.get("Condition"))
+               and "TransactWriteItems" in str(s.get("Condition")) for s in statements)
+    assert not any("secretsmanager:" in str(s["Action"]) for s in statements)
 
 
 def test_tools_are_behind_an_iam_mcp_gateway(tpl):
@@ -261,9 +284,9 @@ def test_tools_are_behind_an_iam_mcp_gateway(tpl):
     t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"AuthorizerType": "AWS_IAM", "ProtocolType": "MCP"})
     target = next(iter(t.find_resources("AWS::BedrockAgentCore::GatewayTarget").values()))["Properties"]
     tools = target["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"]
-    assert {x["Name"] for x in tools} == {"record_sale", "record_restock", "set_stock", "get_stock", "sales_today"}
+    assert {x["Name"] for x in tools} == {"get_inventory", "get_sales_summary"}
     for x in tools:                                  # the system ids are never required from the model
-        assert not {"shop_id", "message_id"} & set(x["InputSchema"].get("Required", []))
+        assert not {"shop_id", "command_id", "lease_epoch", "execution_token"} & set(x["InputSchema"].get("Required", []))
 
 
 def test_only_the_agent_may_call_the_gateway(tpl):

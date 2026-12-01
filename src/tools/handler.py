@@ -6,11 +6,12 @@ the values of the WhatsApp message being handled, so a message can only ever tou
 Every write is exactly once per (message, kind, product): a retried message never counts twice.
 """
 import json
+import hmac
 import logging
 import os
 import re
 import uuid
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -18,7 +19,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 
 from shared import keys
-from shared.auth import authorize_shop
+from shared.auth import AuthorizationDenied, authorize_shop
 from shared.catalog import CatalogContractError, validate_paise, validate_shop_id
 from shared.mutations import normalize_mutation, proposal_hash
 
@@ -222,7 +223,7 @@ def apply_inventory_movement(args: dict) -> dict:
     command_id = _command_id(args.get("command_id"))
     kind, lines = normalize_movement_lines(args.get("kind"), args.get("lines"))
     command_key = keys.command(shop, command_id)
-    existing = table().get_item(Key=command_key).get("Item")
+    existing = table().get_item(Key=command_key, ConsistentRead=True).get("Item")
     lease_epoch = args.get("lease_epoch")
     if isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch < 1:
         raise InventoryTransactionError("lease_epoch must be a positive integer")
@@ -275,7 +276,7 @@ def apply_inventory_movement(args: dict) -> dict:
         "ExpressionAttributeNames": {"#state": "state", "#role": "role"},
         "ExpressionAttributeValues": {":active": "ACTIVE", ":owner": "owner", ":editor": "editor"}}})
     transactions.append({"Update": {"TableName": table().name, "Key": command_key,
-                                     "UpdateExpression": "SET #status=:completed, #result=:result, completed_at=:at REMOVE GSI1PK, GSI1SK",
+                                     "UpdateExpression": "SET #status=:completed, #result=:result, completed_at=:at REMOVE GSI1PK, GSI1SK, execution_token",
                                      "ConditionExpression": ("#status=:processing AND lease_epoch=:epoch AND lease_expires_at>=:now "
                                                              "AND proposal_hash=:hash AND confirmed_proposal_hash=:hash"),
                                      "ExpressionAttributeNames": {"#status": "status", "#result": "result"},
@@ -286,11 +287,16 @@ def apply_inventory_movement(args: dict) -> dict:
         raise InventoryTransactionError("transaction action limit exceeded")
     if len(json.dumps(_json_safe(transactions), separators=(",", ":")).encode()) > MAX_TRANSACTION_BYTES:
         raise InventoryTransactionError("transaction payload limit exceeded")
+    # Use the server clock as close to the transaction as possible; explicit
+    # lease_checked_at is retained only for the local primitive's clock tests.
+    if not args.get("lease_checked_at"):
+        lease_checked_at = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+        transactions[-1]["Update"]["ExpressionAttributeValues"][":now"] = lease_checked_at
     client = table().meta.client
     try:
-        client.transact_write_items(TransactItems=transactions, ClientRequestToken=command_id)
+        client.transact_write_items(TransactItems=transactions)
     except client.exceptions.TransactionCanceledException as error:
-        existing = table().get_item(Key=command_key).get("Item")
+        existing = table().get_item(Key=command_key, ConsistentRead=True).get("Item")
         if existing and existing.get("status") in {"COMPLETED", "FAILED"} and existing.get("result") is not None:
             return {**existing["result"], "idempotent": True}
         if not existing or existing.get("status") != "PROCESSING" or existing.get("lease_epoch") != lease_epoch or \
@@ -391,3 +397,62 @@ def handler(event, context):
         return {"error": str(e)}
     log.info("%s shop=%s msg=%s", name, args["shop_id"], args["message_id"])
     return out
+
+
+def _retail_context(args):
+    """Independently verify the live, server-issued command lease before any MCP read."""
+    shop = validate_shop_id(args.get("shop_id"))
+    command_id = _command_id(args.get("command_id"))
+    token = args.get("execution_token")
+    epoch = args.get("lease_epoch")
+    if not isinstance(token, str) or not re.fullmatch(r"[0-9a-f]{64}", token):
+        raise AuthorizationDenied("invalid execution context")
+    if not isinstance(epoch, str) or not re.fullmatch(r"[1-9][0-9]{0,18}", epoch):
+        raise AuthorizationDenied("invalid execution context")
+    command = table().get_item(Key=keys.command(shop, command_id), ConsistentRead=True).get("Item")
+    if not command or command.get("status") != "PROCESSING" or command.get("lease_epoch") != int(epoch):
+        raise AuthorizationDenied("invalid execution context")
+    stored = command.get("execution_token")
+    if not isinstance(stored, str) or not hmac.compare_digest(stored, token):
+        raise AuthorizationDenied("invalid execution context")
+    if datetime.fromisoformat(command["lease_expires_at"].replace("Z", "+00:00")) <= datetime.now(timezone.utc):
+        raise AuthorizationDenied("expired execution context")
+    if command.get("request", {}).get("kind") != "QUESTION":
+        raise AuthorizationDenied("read command required")
+    authorize_shop(table(), command.get("actor_sub"), shop, "inventory.read")
+    return shop
+
+
+def retail_handler(event, context):
+    """Deployed MCP boundary: read-only tools, never legacy WhatsApp mutations."""
+    try:
+        custom = getattr(getattr(context, "client_context", None), "custom", None) or {}
+        name = custom.get("bedrockAgentCoreToolName", "").split("___")[-1]
+        if name not in {"get_inventory", "get_sales_summary"} or not isinstance(event, dict):
+            return {"error": "unsupported tool"}
+        shop = _retail_context(event)
+        if name == "get_inventory":
+            sku = event.get("sku")
+            if sku:
+                from shared.catalog import validate_sku
+                sku = validate_sku(sku)
+                item = table().get_item(Key=keys.inventory(shop, sku), ConsistentRead=True).get("Item")
+                return _json_safe({"items": [{"sku": sku, "quantity": item["quantity"]}] if item else [],
+                                   "truncated": False})
+            page = table().query(KeyConditionExpression=Key("pk").eq(f"SHOP#{shop}") & Key("sk").begins_with("INV#"),
+                                 Limit=100, ConsistentRead=True)
+            return _json_safe({"items": [{"sku": x["sk"].removeprefix("INV#"), "quantity": x["quantity"]}
+                                        for x in page.get("Items", [])], "truncated": bool(page.get("LastEvaluatedKey"))})
+        start, end = date.fromisoformat(event["from_date"]), date.fromisoformat(event["to_date"])
+        if not 0 <= (end - start).days <= 30:
+            return {"error": "invalid date range (maximum 31 days)"}
+        days = []
+        for offset in range((end - start).days + 1):
+            day = (start + timedelta(days=offset)).isoformat()
+            item = table().get_item(Key=keys.daily_shop_aggregate(shop, day), ConsistentRead=True).get("Item")
+            if item:
+                days.append({"date": day, "sold_quantity": item.get("sold_quantity", 0),
+                             "sales_paise": item.get("sales_paise", 0)})
+        return _json_safe({"days": days, "currency": "INR"})
+    except (AuthorizationDenied, ValueError, KeyError, TypeError):
+        return {"error": "request denied or invalid"}
