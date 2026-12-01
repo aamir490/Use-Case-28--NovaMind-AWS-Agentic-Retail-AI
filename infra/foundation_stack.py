@@ -22,6 +22,7 @@ from constructs import Construct
 
 from infra.agent_runtime import AgentRuntime
 from infra.gateway import ShopToolsGateway
+from infra.web_hosting import RetailWebHosting
 
 SRC = "src"
 
@@ -86,6 +87,10 @@ class FoundationStack(Stack):
             return logs.LogGroup(self, f"{name}Logs", log_group_name=f"/aws/lambda/{prefix}-{name.lower()}", retention=logs.RetentionDays.ONE_WEEK,
                                  removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY)
 
+        website = RetailWebHosting(self, "Website", prod=prod)
+        website_origin = website.url
+        browser_origins = [website_origin] + ([] if prod else ["http://localhost:5173"])
+
         # The browser is an OAuth public client: it receives tokens through the
         # authorization-code + PKCE flow, never AWS credentials or a client secret.
         user_pool = cognito.UserPool(
@@ -124,11 +129,11 @@ class FoundationStack(Stack):
                     cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="inventory.write", scope_description="inventory.write")),
                     cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="shops.manage", scope_description="shops.manage")),
                 ],
-                callback_urls=["http://localhost:5173/auth/callback"],
-                logout_urls=["http://localhost:5173/"],
+                callback_urls=[f"{origin}/auth/callback" for origin in browser_origins],
+                logout_urls=[f"{origin}/" for origin in browser_origins],
             ),
         )
-        user_pool.add_domain("HostedUi", cognito_domain=cognito.CognitoDomainOptions(
+        hosted_ui = user_pool.add_domain("HostedUi", cognito_domain=cognito.CognitoDomainOptions(
             domain_prefix=f"novamind-retail-{stage}"))
 
         ingest = lambda_.Function(
@@ -228,7 +233,16 @@ class FoundationStack(Stack):
                 actions=["bedrock-agentcore:ListEvents", "bedrock-agentcore:CreateEvent"], resources=[memory.ref]))
             CfnOutput(self, "PreferenceMemoryId", value=memory_id)
 
-        api = apigw.HttpApi(self, "Webhook", api_name=f"{prefix}-api", description=f"NovaMind retail {stage} API")
+        api = apigw.HttpApi(
+            self, "Webhook", api_name=f"{prefix}-api", description=f"NovaMind retail {stage} API",
+            cors_preflight=apigw.CorsPreflightOptions(
+                allow_origins=browser_origins,
+                allow_headers=["authorization", "content-type", "idempotency-key"],
+                allow_methods=[apigw.CorsHttpMethod.GET, apigw.CorsHttpMethod.POST,
+                               apigw.CorsHttpMethod.PUT, apigw.CorsHttpMethod.OPTIONS],
+                allow_credentials=False, max_age=Duration.minutes(5),
+            ),
+        )
         # Legacy WhatsApp resources are retained temporarily but no public route is exposed.
         jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
             "SpaJwtAuthorizer",
@@ -286,6 +300,10 @@ class FoundationStack(Stack):
         cw.Alarm(self, "DLQNotEmpty", metric=command_dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
                  threshold=1, evaluation_periods=1, alarm_name=f"{prefix}-command-dlq-not-empty", alarm_description="Retail command failed: inspect command DLQ")
 
+        CfnOutput(self, "WebsiteUrl", value=website.url)
+        CfnOutput(self, "WebsiteBucketName", value=website.bucket.bucket_name)
+        CfnOutput(self, "WebsiteDistributionId", value=website.distribution.distribution_id)
+        CfnOutput(self, "CognitoUrl", value=hosted_ui.base_url())
         CfnOutput(self, "ApiUrl", value=api.api_endpoint)
         CfnOutput(self, "TableName", value=table.table_name)
         CfnOutput(self, "SecretArn", value=whatsapp.secret_arn)
