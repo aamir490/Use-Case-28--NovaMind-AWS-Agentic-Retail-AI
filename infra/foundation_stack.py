@@ -5,8 +5,10 @@ Secrets in Secrets Manager. Least-privilege IAM. Part 3: the dispatcher asks the
 """
 from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
+from aws_cdk import aws_apigatewayv2_authorizers as apigw_authorizers
 from aws_cdk import aws_apigatewayv2_integrations as integrations
 from aws_cdk import aws_cloudwatch as cw
+from aws_cdk import aws_cognito as cognito
 from aws_cdk import aws_dynamodb as ddb
 from aws_cdk import aws_events as events
 from aws_cdk import aws_events_targets as event_targets
@@ -82,6 +84,52 @@ class FoundationStack(Stack):
         def log_group(name):
             return logs.LogGroup(self, f"{name}Logs", retention=logs.RetentionDays.ONE_MONTH,
                                  removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY)
+
+        # The browser is an OAuth public client: it receives tokens through the
+        # authorization-code + PKCE flow, never AWS credentials or a client secret.
+        user_pool = cognito.UserPool(
+            self, "Users",
+            user_pool_name=f"novamind-retail-{stage}-users",
+            self_sign_up_enabled=False,
+            sign_in_aliases=cognito.SignInAliases(email=True),
+            auto_verify=cognito.AutoVerifiedAttrs(email=True),
+            account_recovery=cognito.AccountRecovery.EMAIL_ONLY,
+            mfa=cognito.Mfa.OPTIONAL,
+            mfa_second_factor=cognito.MfaSecondFactor(otp=True, sms=False),
+            removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY,
+        )
+        resource_server = user_pool.add_resource_server(
+            "RetailApiScopes",
+            identifier="novamind-retail-api",
+            scopes=[
+                cognito.ResourceServerScope(scope_name="shops.read", scope_description="Read shops"),
+                cognito.ResourceServerScope(scope_name="inventory.read", scope_description="Read inventory"),
+                cognito.ResourceServerScope(scope_name="inventory.write", scope_description="Write inventory"),
+                cognito.ResourceServerScope(scope_name="shops.manage", scope_description="Manage shops"),
+            ],
+        )
+        spa_client = user_pool.add_client(
+            "SpaClient",
+            user_pool_client_name=f"novamind-retail-{stage}-spa",
+            generate_secret=False,
+            prevent_user_existence_errors=True,
+            enable_token_revocation=True,
+            o_auth=cognito.OAuthSettings(
+                flows=cognito.OAuthFlows(authorization_code_grant=True),
+                scopes=[
+                    cognito.OAuthScope.OPENID,
+                    cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="shops.read", scope_description="shops.read")),
+                    cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="inventory.read", scope_description="inventory.read")),
+                    cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="inventory.write", scope_description="inventory.write")),
+                    cognito.OAuthScope.resource_server(resource_server, cognito.ResourceServerScope(scope_name="shops.manage", scope_description="shops.manage")),
+                ],
+                callback_urls=["http://localhost:5173/auth/callback"],
+                logout_urls=["http://localhost:5173/"],
+            ),
+        )
+        user_pool.add_domain("HostedUi", cognito_domain=cognito.CognitoDomainOptions(
+            domain_prefix=f"novamind-retail-{stage}"))
+
         ingest = lambda_.Function(
             self, "Ingest", handler="ingest.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Ingest"),
             environment={"TABLE_NAME": table.table_name, "QUEUE_URL": inbox.queue_url, "SECRET_ID": whatsapp.secret_arn},
@@ -104,6 +152,10 @@ class FoundationStack(Stack):
             self, "CommandReconciler", handler="commands.handler.reconcile", timeout=Duration.seconds(30),
             log_group=log_group("CommandReconciler"),
             environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
+        )
+        auth_api = lambda_.Function(
+            self, "AuthApi", handler="auth.handler.session", timeout=Duration.seconds(10),
+            log_group=log_group("AuthApi"), **common,
         )
         events.Rule(
             self, "CommandReconciliationSchedule", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
@@ -150,6 +202,17 @@ class FoundationStack(Stack):
         api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
         hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)
         api.add_routes(path="/webhook", methods=[apigw.HttpMethod.GET, apigw.HttpMethod.POST], integration=hook)
+        jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
+            "SpaJwtAuthorizer",
+            jwt_issuer=f"https://cognito-idp.{self.region}.amazonaws.com/{user_pool.user_pool_id}",
+            jwt_audience=[spa_client.user_pool_client_id],
+        )
+        api.add_routes(
+            path="/v1/session", methods=[apigw.HttpMethod.GET],
+            integration=integrations.HttpLambdaIntegration("AuthSessionIntegration", auth_api),
+            authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/shops.read"],
+        )
 
         cw.Alarm(self, "DLQNotEmpty", metric=dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
                  threshold=1, evaluation_periods=1, alarm_description="A message failed 3 times: look at the DLQ")
@@ -162,3 +225,5 @@ class FoundationStack(Stack):
         CfnOutput(self, "CommandDLQUrl", value=command_dlq.queue_url)
         CfnOutput(self, "AgentRuntimeArn", value=agent.arn)
         CfnOutput(self, "GatewayUrl", value=gateway.url)
+        CfnOutput(self, "UserPoolId", value=user_pool.user_pool_id)
+        CfnOutput(self, "SpaClientId", value=spa_client.user_pool_client_id)

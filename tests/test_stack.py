@@ -133,6 +133,48 @@ def test_webhook_route_exists(tpl):
     t.has_resource_properties("AWS::ApiGatewayV2::Route", {"RouteKey": "GET /webhook"})
 
 
+def test_spa_uses_a_public_code_grant_client_with_retail_scopes(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::Cognito::UserPool", {
+        "AdminCreateUserConfig": {"AllowAdminCreateUserOnly": True},
+        "MfaConfiguration": "OPTIONAL",
+    })
+    t.has_resource_properties("AWS::Cognito::UserPoolResourceServer", {
+        "Identifier": "novamind-retail-api",
+        "Scopes": Match.array_with([
+            Match.object_like({"ScopeName": "shops.read"}),
+            Match.object_like({"ScopeName": "inventory.read"}),
+            Match.object_like({"ScopeName": "inventory.write"}),
+            Match.object_like({"ScopeName": "shops.manage"}),
+        ]),
+    })
+    clients = t.find_resources("AWS::Cognito::UserPoolClient")
+    assert len(clients) == 1
+    client = next(iter(clients.values()))["Properties"]
+    assert client["GenerateSecret"] is False
+    assert client["AllowedOAuthFlows"] == ["code"]
+    assert "implicit" not in client["AllowedOAuthFlows"]
+    assert {
+        _resolve_oauth_scope(scope, tpl[1].to_json()["Resources"])
+        for scope in client["AllowedOAuthScopes"]
+    } >= {
+        "novamind-retail-api/shops.read", "novamind-retail-api/inventory.read",
+        "novamind-retail-api/inventory.write", "novamind-retail-api/shops.manage",
+    }
+    assert not t.find_resources("AWS::Cognito::IdentityPool")
+
+
+def test_spa_routes_require_a_scoped_cognito_jwt(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::ApiGatewayV2::Authorizer", {
+        "AuthorizerType": "JWT",
+        "JwtConfiguration": Match.object_like({"Audience": [Match.any_value()], "Issuer": Match.any_value()}),
+    })
+    t.has_resource_properties("AWS::ApiGatewayV2::Route", {
+        "RouteKey": "GET /v1/session",
+        "AuthorizationType": "JWT",
+        "AuthorizationScopes": ["novamind-retail-api/shops.read"],
+    })
 def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
     stage, t = tpl
     t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {
@@ -194,3 +236,26 @@ def test_only_the_agent_may_call_the_gateway(tpl):
              if "bedrock-agentcore:InvokeGateway" in str(s["Action"])]
     assert len(stmts) == 1
     t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {"EnvironmentVariables": Match.object_like({"GATEWAY_URL": Match.any_value()})})
+
+
+
+def _resolve_oauth_scope(value, resources):
+    if isinstance(value, str):
+        return value
+
+    if isinstance(value, dict):
+        if "Fn::Join" in value:
+            separator, parts = value["Fn::Join"]
+            return separator.join(
+                _resolve_oauth_scope(part, resources)
+                for part in parts
+            )
+
+        if "Ref" in value:
+            resource = resources[value["Ref"]]
+            assert resource["Type"] == "AWS::Cognito::UserPoolResourceServer"
+            return _resolve_oauth_scope(
+                resource["Properties"]["Identifier"], resources
+            )
+
+    raise AssertionError(f"Unsupported OAuth scope: {value!r}")
