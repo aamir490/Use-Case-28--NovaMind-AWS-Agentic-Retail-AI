@@ -62,5 +62,9 @@ def daily_shop_aggregate(shop_id: str, day: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"AGG#DAY#{day}"}
 
 
+def idempotency(shop_id: str, key: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"IDEMPOTENCY#{key}"}
+
+
 def event(shop_id: str, day: str, wamid: str, kind: str, product: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"EVT#{day}#{wamid}#{kind}#{product}"}

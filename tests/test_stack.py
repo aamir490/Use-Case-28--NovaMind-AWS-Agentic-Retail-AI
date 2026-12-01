@@ -18,7 +18,7 @@ def tpl(request, tmp_path_factory):
 
 def test_queue_is_fifo_with_dead_letter_queue(tpl):
     _, t = tpl
-    t.resource_count_is("AWS::SQS::Queue", 2)
+    t.resource_count_is("AWS::SQS::Queue", 4)
     t.has_resource_properties("AWS::SQS::Queue", {"FifoQueue": True, "RedrivePolicy": {"maxReceiveCount": 3, "deadLetterTargetArn": Match.any_value()}})
 
 
@@ -26,6 +26,7 @@ def test_table_has_backups_and_ttl(tpl):
     stage, t = tpl
     t.has_resource_properties("AWS::DynamoDB::GlobalTable", {
         "TimeToLiveSpecification": {"AttributeName": "ttl", "Enabled": True},
+        "StreamSpecification": {"StreamViewType": "NEW_IMAGE"},
         "Replicas": [Match.object_like({"PointInTimeRecoverySpecification": {"PointInTimeRecoveryEnabled": True},
                                         "DeletionProtectionEnabled": stage == "prod"})]})
 
@@ -36,9 +37,55 @@ def test_lambdas_only_touch_their_own_key_prefixes(tpl):
     ddb_statements = [s for p in policies.values() for s in p["Properties"]["PolicyDocument"]["Statement"]
                       if any(str(a).startswith("dynamodb:") for a in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]]))]
     assert ddb_statements, "expected DynamoDB statements"
+    table_actions = {"dynamodb:GetItem", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:Query",
+                     "dynamodb:BatchGetItem", "dynamodb:BatchWriteItem", "dynamodb:TransactGetItems",
+                     "dynamodb:TransactWriteItems"}
     for s in ddb_statements:
-        assert "dynamodb:LeadingKeys" in str(s.get("Condition")), f"unscoped table access: {s['Action']}"
-        assert "dynamodb:Scan" not in str(s["Action"]) and "dynamodb:DeleteItem" not in str(s["Action"])
+        actions = set(s["Action"] if isinstance(s["Action"], list) else [s["Action"]])
+        if actions & table_actions:
+            assert "dynamodb:LeadingKeys" in str(s.get("Condition")), f"unscoped table access: {s['Action']}"
+        assert "dynamodb:Scan" not in actions and "dynamodb:DeleteItem" not in actions
+
+
+def test_command_stream_publisher_is_disabled_and_reports_partial_failures(tpl):
+    _, t = tpl
+    t.has_resource_properties("AWS::Lambda::Function", {
+        "Handler": "commands.handler.stream_publisher",
+        "Environment": {"Variables": Match.object_like({
+            "TABLE_NAME": Match.any_value(), "COMMAND_QUEUE_URL": Match.any_value()})},
+    })
+    t.has_resource_properties("AWS::Lambda::EventSourceMapping", {
+        "Enabled": False,
+        "StartingPosition": "LATEST",
+        "FunctionResponseTypes": ["ReportBatchItemFailures"],
+        "EventSourceArn": Match.any_value(),
+    })
+
+
+def test_command_queue_has_its_own_fifo_dlq(tpl):
+    _, t = tpl
+    queues = t.find_resources("AWS::SQS::Queue")
+    command_queues = [resource["Properties"] for logical_id, resource in queues.items() if "Command" in logical_id]
+    assert len(command_queues) == 2 and all(queue["FifoQueue"] is True for queue in command_queues)
+    assert sum("RedrivePolicy" in queue for queue in command_queues) == 1
+
+
+def test_command_publisher_has_narrow_table_and_queue_permissions(tpl):
+    _, t = tpl
+    publisher = next(resource for resource in t.find_resources("AWS::Lambda::Function").values()
+                     if resource["Properties"]["Handler"] == "commands.handler.stream_publisher")
+    role_id = publisher["Properties"]["Role"]["Fn::GetAtt"][0]
+    policies = [policy for policy in t.find_resources("AWS::IAM::Policy").values()
+                if {"Ref": role_id} in policy["Properties"]["Roles"]]
+    statements = [statement for policy in policies
+                  for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
+    updates = [statement for statement in statements if "dynamodb:UpdateItem" in str(statement["Action"])
+               and "dynamodb:LeadingKeys" in str(statement.get("Condition"))]
+    sends = [statement for statement in statements if "sqs:SendMessage" in str(statement["Action"])]
+    stream_reads = [statement for statement in statements if "dynamodb:GetRecords" in str(statement["Action"])]
+    assert len(updates) == 1 and "SHOP#*" in str(updates[0]["Condition"])
+    assert len(sends) == 1 and sends[0]["Resource"] != "*"
+    assert len(stream_reads) == 1 and stream_reads[0]["Resource"] != "*"
 
 
 def test_dispatcher_reports_partial_batch_failures(tpl):

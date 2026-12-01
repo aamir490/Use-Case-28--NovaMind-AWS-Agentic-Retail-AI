@@ -32,6 +32,7 @@ class FoundationStack(Stack):
             partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
             sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
             billing=ddb.Billing.on_demand(),
+            dynamo_stream=ddb.StreamViewType.NEW_IMAGE,
             point_in_time_recovery_specification=ddb.PointInTimeRecoverySpecification(point_in_time_recovery_enabled=True),
             time_to_live_attribute="ttl",
             deletion_protection=prod,
@@ -45,6 +46,16 @@ class FoundationStack(Stack):
             visibility_timeout=Duration.seconds(360),          # 6x the dispatcher timeout
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
             dead_letter_queue=sqs.DeadLetterQueue(queue=dlq, max_receive_count=3),
+        )
+        command_dlq = sqs.Queue(
+            self, "CommandDLQ", fifo=True, retention_period=Duration.days(14),
+            encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
+        )
+        command_queue = sqs.Queue(
+            self, "CommandQueue", fifo=True, content_based_deduplication=False,
+            visibility_timeout=Duration.seconds(360),
+            encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
+            dead_letter_queue=sqs.DeadLetterQueue(queue=command_dlq, max_receive_count=3),
         )
 
         whatsapp = secrets.Secret(
@@ -73,6 +84,15 @@ class FoundationStack(Stack):
             self, "Tools", handler="tools.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
         )
+        command_publisher = lambda_.Function(
+            self, "CommandPublisher", handler="commands.handler.stream_publisher", timeout=Duration.seconds(30),
+            log_group=log_group("CommandPublisher"),
+            environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
+        )
+        command_publisher.add_event_source(sources.DynamoEventSource(
+            table, starting_position=lambda_.StartingPosition.LATEST, batch_size=10,
+            report_batch_item_failures=True, enabled=False,
+        ))
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
         agent = AgentRuntime(self, "Agent", stage=stage, code_dir=agent_code,   # Part 3: the first agent
                              env={"GATEWAY_URL": gateway.url})                    # Part 4: its tools
@@ -100,6 +120,8 @@ class FoundationStack(Stack):
         whatsapp.grant_read(dispatcher)                                         # the WhatsApp token to reply
         # tools: read and write shop rows only (stock + events, in transactions), no scans, no deletes
         tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))
+        command_publisher.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
+        command_queue.grant_send_messages(command_publisher)
 
         api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
         hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)
@@ -112,5 +134,7 @@ class FoundationStack(Stack):
         CfnOutput(self, "TableName", value=table.table_name)
         CfnOutput(self, "SecretArn", value=whatsapp.secret_arn)
         CfnOutput(self, "DLQUrl", value=dlq.queue_url)
+        CfnOutput(self, "CommandQueueUrl", value=command_queue.queue_url)
+        CfnOutput(self, "CommandDLQUrl", value=command_dlq.queue_url)
         CfnOutput(self, "AgentRuntimeArn", value=agent.arn)
         CfnOutput(self, "GatewayUrl", value=gateway.url)
