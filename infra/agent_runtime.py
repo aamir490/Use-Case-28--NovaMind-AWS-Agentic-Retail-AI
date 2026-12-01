@@ -40,8 +40,8 @@ class AgentRuntime(Construct):
 
         self.runtime = agentcore.CfnRuntime(
             self, "Runtime",
-            agent_runtime_name=f"corner_shop_{stage}",
-            description="Corner Shop AI: understands the owner's WhatsApp messages",
+            agent_runtime_name=f"novamind_retail_{stage}",
+            description="NovaMind AI: authorized retail business intelligence",
             role_arn=role.role_arn,
             agent_runtime_artifact=agentcore.CfnRuntime.AgentRuntimeArtifactProperty(
                 code_configuration=agentcore.CfnRuntime.CodeConfigurationProperty(

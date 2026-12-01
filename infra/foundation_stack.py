@@ -30,9 +30,10 @@ class FoundationStack(Stack):
     def __init__(self, scope: Construct, cid: str, *, stage: str, agent_code: str = "build/agent", **kw) -> None:
         super().__init__(scope, cid, **kw)
         prod = stage == "prod"
+        prefix = f"novamind-retail-{stage}"
 
         table = ddb.TableV2(
-            self, "Shop",
+            self, "Shop", table_name=f"{prefix}-data",
             partition_key=ddb.Attribute(name="pk", type=ddb.AttributeType.STRING),
             sort_key=ddb.Attribute(name="sk", type=ddb.AttributeType.STRING),
             billing=ddb.Billing.on_demand(),
@@ -48,27 +49,27 @@ class FoundationStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY,
         )
 
-        dlq = sqs.Queue(self, "InboxDLQ", fifo=True, retention_period=Duration.days(14),
+        dlq = sqs.Queue(self, "InboxDLQ", queue_name=f"{prefix}-legacy-dlq.fifo", fifo=True, retention_period=Duration.days(14),
                         encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True)
         inbox = sqs.Queue(
-            self, "Inbox", fifo=True, content_based_deduplication=False,
+            self, "Inbox", queue_name=f"{prefix}-legacy-inbox.fifo", fifo=True, content_based_deduplication=False,
             visibility_timeout=Duration.seconds(360),          # 6x the dispatcher timeout
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
             dead_letter_queue=sqs.DeadLetterQueue(queue=dlq, max_receive_count=3),
         )
         command_dlq = sqs.Queue(
-            self, "CommandDLQ", fifo=True, retention_period=Duration.days(14),
+            self, "CommandDLQ", queue_name=f"{prefix}-command-dlq.fifo", fifo=True, retention_period=Duration.days(14),
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
         )
         command_queue = sqs.Queue(
-            self, "CommandQueue", fifo=True, content_based_deduplication=False,
+            self, "CommandQueue", queue_name=f"{prefix}-commands.fifo", fifo=True, content_based_deduplication=False,
             visibility_timeout=Duration.seconds(360),
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
             dead_letter_queue=sqs.DeadLetterQueue(queue=command_dlq, max_receive_count=3),
         )
 
         whatsapp = secrets.Secret(
-            self, "WhatsAppSecret",
+            self, "WhatsAppSecret", secret_name=f"{prefix}-legacy-whatsapp",
             description="WhatsApp Cloud API: app_secret, verify_token (and later access_token)",
             generate_secret_string=secrets.SecretStringGenerator(
                 secret_string_template='{"app_secret": "set-me"}', generate_string_key="verify_token",
@@ -82,7 +83,7 @@ class FoundationStack(Stack):
         )
 
         def log_group(name):
-            return logs.LogGroup(self, f"{name}Logs", retention=logs.RetentionDays.ONE_MONTH,
+            return logs.LogGroup(self, f"{name}Logs", log_group_name=f"/aws/lambda/{prefix}-{name.lower()}", retention=logs.RetentionDays.ONE_WEEK,
                                  removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY)
 
         # The browser is an OAuth public client: it receives tokens through the
@@ -131,16 +132,16 @@ class FoundationStack(Stack):
             domain_prefix=f"novamind-retail-{stage}"))
 
         ingest = lambda_.Function(
-            self, "Ingest", handler="ingest.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Ingest"),
+            self, "Ingest", function_name=f"{prefix}-ingest", handler="ingest.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Ingest"),
             environment={"TABLE_NAME": table.table_name, "QUEUE_URL": inbox.queue_url, "SECRET_ID": whatsapp.secret_arn},
             **common,
         )
         tools = lambda_.Function(                                             # Part 4: stock and sales tools
-            self, "Tools", handler="tools.handler.retail_handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
+            self, "Tools", function_name=f"{prefix}-tools", handler="tools.handler.retail_handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
         )
         command_publisher = lambda_.Function(
-            self, "CommandPublisher", handler="commands.handler.stream_publisher", timeout=Duration.seconds(30),
+            self, "CommandPublisher", function_name=f"{prefix}-commandpublisher", handler="commands.handler.stream_publisher", timeout=Duration.seconds(30),
             log_group=log_group("CommandPublisher"),
             environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
         )
@@ -149,20 +150,20 @@ class FoundationStack(Stack):
             report_batch_item_failures=True, enabled=False,
         ))
         command_reconciler = lambda_.Function(
-            self, "CommandReconciler", handler="commands.handler.reconcile", timeout=Duration.seconds(30),
+            self, "CommandReconciler", function_name=f"{prefix}-commandreconciler", handler="commands.handler.reconcile", timeout=Duration.seconds(30),
             log_group=log_group("CommandReconciler"),
             environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
         )
         auth_api = lambda_.Function(
-            self, "AuthApi", handler="auth.handler.session", timeout=Duration.seconds(10),
+            self, "AuthApi", function_name=f"{prefix}-authapi", handler="auth.handler.session", timeout=Duration.seconds(10),
             log_group=log_group("AuthApi"), **common,
         )
         web_api = lambda_.Function(
-            self, "WebApi", handler="webapi.handler.handler", timeout=Duration.seconds(30),
+            self, "WebApi", function_name=f"{prefix}-webapi", handler="webapi.handler.handler", timeout=Duration.seconds(30),
             log_group=log_group("WebApi"), environment={"TABLE_NAME": table.table_name}, **common,
         )
         events.Rule(
-            self, "CommandReconciliationSchedule", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
+            self, "CommandReconciliationSchedule", rule_name=f"{prefix}-reconcile", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
             targets=[event_targets.LambdaFunction(command_reconciler)],
         )
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
@@ -171,7 +172,7 @@ class FoundationStack(Stack):
         gateway.allow(agent.role)                                               # only the agent may call the tools
 
         dispatcher = lambda_.Function(
-            self, "Dispatcher", handler="dispatcher.handler.command_handler", timeout=Duration.seconds(60), log_group=log_group("Dispatcher"),
+            self, "Dispatcher", function_name=f"{prefix}-dispatcher", handler="dispatcher.handler.command_handler", timeout=Duration.seconds(60), log_group=log_group("Dispatcher"),
             environment={"TABLE_NAME": table.table_name, "AGENT_RUNTIME_ARN": agent.arn},
             **common,
         )
@@ -211,7 +212,7 @@ class FoundationStack(Stack):
         web_api.add_to_role_policy(rows(["dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"], transaction=True))
         web_api.add_to_role_policy(rows(["dynamodb:ConditionCheckItem"], ["USER#"], transaction=True))
 
-        api = apigw.HttpApi(self, "Webhook", description=f"NovaMind retail {stage} API")
+        api = apigw.HttpApi(self, "Webhook", api_name=f"{prefix}-api", description=f"NovaMind retail {stage} API")
         # Legacy WhatsApp resources are retained temporarily but no public route is exposed.
         jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
             "SpaJwtAuthorizer",
@@ -260,8 +261,8 @@ class FoundationStack(Stack):
             authorization_scopes=["novamind-retail-api/inventory.read"],
         )
 
-        cw.Alarm(self, "DLQNotEmpty", metric=dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
-                 threshold=1, evaluation_periods=1, alarm_description="A message failed 3 times: look at the DLQ")
+        cw.Alarm(self, "DLQNotEmpty", metric=command_dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
+                 threshold=1, evaluation_periods=1, alarm_name=f"{prefix}-command-dlq-not-empty", alarm_description="Retail command failed: inspect command DLQ")
 
         CfnOutput(self, "ApiUrl", value=api.api_endpoint)
         CfnOutput(self, "TableName", value=table.table_name)

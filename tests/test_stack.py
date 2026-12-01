@@ -219,7 +219,7 @@ def test_web_api_has_only_scoped_dynamodb_permissions(tpl):
 def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
     stage, t = tpl
     t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {
-        "AgentRuntimeName": f"corner_shop_{stage}",
+        "AgentRuntimeName": f"novamind_retail_{stage}",
         "AgentRuntimeArtifact": {"CodeConfiguration": {"EntryPoint": ["main.py"], "Runtime": "PYTHON_3_13"}}})
     statements = [s for p in t.find_resources("AWS::IAM::Policy").values()
                   for s in p["Properties"]["PolicyDocument"]["Statement"]
@@ -318,3 +318,19 @@ def _resolve_oauth_scope(value, resources):
             )
 
     raise AssertionError(f"Unsupported OAuth scope: {value!r}")
+
+
+def test_novamind_resource_names_and_log_retention(tpl):
+    stage, t = tpl
+    prefix = f"novamind-retail-{stage}"
+    for resource in t.find_resources("AWS::Lambda::Function").values():
+        assert resource["Properties"]["FunctionName"].startswith(prefix + "-")
+    for resource in t.find_resources("AWS::SQS::Queue").values():
+        assert resource["Properties"]["QueueName"].startswith(prefix + "-")
+    t.has_resource_properties("AWS::DynamoDB::GlobalTable", {"TableName": prefix + "-data"})
+    t.has_resource_properties("AWS::ApiGatewayV2::Api", {"Name": prefix + "-api"})
+    t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"Name": prefix + "-gateway"})
+    groups = t.find_resources("AWS::Logs::LogGroup")
+    named = [r["Properties"] for r in groups.values() if str(r["Properties"].get("LogGroupName", "")).startswith("/aws/lambda/" + prefix)]
+    assert len(named) == 7
+    assert all(r["RetentionInDays"] == 7 for r in named)

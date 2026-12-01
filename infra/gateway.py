@@ -63,7 +63,7 @@ class ShopToolsGateway(Construct):
         role = iam.Role(self, "Role", assumed_by=iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"))
         tools_fn.grant_invoke(role)
         self.gateway = agentcore.CfnGateway(
-            self, "Gateway", name=f"corner-shop-tools-{stage}", role_arn=role.role_arn,
+            self, "Gateway", name=f"novamind-retail-{stage}-gateway", role_arn=role.role_arn,
             authorizer_type="AWS_IAM", protocol_type="MCP",
             description="NovaMind retail: authorized read-only inventory and sales over MCP")
         target = agentcore.CfnGatewayTarget(

@@ -1,0 +1,9 @@
+# Synthetic Indian retail demo data
+
+This offline generator produces 100 shared product identities in 10 categories, copied into three independent shop partitions (300 catalog records), 90 inclusive calendar days, and exactly 5,000 single-SKU sales across all three shops. Each shop starts with synthetic opening restocks and is replenished before a sale that would exhaust stock. Dates use Asia/Kolkata, timestamps use UTC, all money is integer INR paise. Opening and replenishment movements are additional to the 5,000 sales. No customer, phone, credential, real Cognito subject or payment data is generated.
+
+`python scripts/generate_demo_data.py --end-date 2026-12-01 --seed 2026`
+
+Output `items.jsonl` contains DynamoDB-compatible **plain JSON** item objects (not AttributeValue wire format). `manifest.json` contains counts, SHA-256, seed, window and per-shop summaries. The dataset uses existing META, SKU, ALIAS, INV, MOV and AGG keys; every movement contributes to its SKU/day and shop/day totals. Historical synthetic movements have deterministic UUIDs and explicit `source=synthetic_demo`; they are imported historical facts, not fabricated live commands or user confirmations. No CMD, idempotency, membership or execution-token records are created. Real demo memberships must be mapped to actual Cognito subjects in a separately approved deployment step.
+
+The `demo_gst_rate_bps` field contains invented tax-rate examples for UI/testing only, not verified statutory GST classifications or tax advice. No tax invoices or GST liabilities are calculated. `unit_price_paise` is the synthetic selling amount; current aggregates sum it without tax separation. Data generation is local only; no AWS import is included. The eventual importer must be explicit, non-overwriting, dev-only and validated before use.
