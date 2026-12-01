@@ -3,7 +3,7 @@ export type Day = {date:string; sold_quantity:string; sales_paise:string};
 export type Shop = {shop_id:string; role:'owner'|'editor'|'viewer'};
 export type Command = {command_id:string; status:string; result?:{reply?:string;error?:string;ok?:boolean}; proposal?:unknown; proposal_hash?:string; confirmation_expires_at?:string};
 export type Preferences = {language?:'en'|'hi'|'mr'; detail?:'brief'|'standard'|'detailed'};
-export type Demo = {end_date:string; shops:Record<string,{items:Item[];days:Day[]}>};
+export type Demo = {end_date:string; shops:Record<string,{items:Item[];days:Day[];category_days?:{date:string;category:string;sales_paise:string}[]}>};
 export const demoMode = (import.meta.env.VITE_MODE || 'demo') === 'demo';
 const base = (import.meta.env.VITE_API_URL || '').replace(/\/$/,'');
 const auth = (import.meta.env.VITE_COGNITO_URL || '').replace(/\/$/,'');

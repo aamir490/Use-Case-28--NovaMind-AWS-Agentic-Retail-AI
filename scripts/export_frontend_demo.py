@@ -31,7 +31,20 @@ def main():
         days = [{'date': r['sk'][8:], 'sold_quantity': str(r.get('sold_quantity', 0)), 'sales_paise': str(r.get('sales_paise', 0))} for r in partition if r['sk'].startswith('AGG#DAY#') and len(r['sk']) == 18]
         if sum(int(d['sales_paise']) for d in days) != manifest['shops'][shop]['sales_paise']:
             raise SystemExit('STOP: sales reconciliation failed')
-        result['shops'][shop] = {'items': items, 'days': sorted(days, key=lambda d: d['date'])}
+        category_totals = {}
+        for r in partition:
+            if r['sk'].startswith('MOV#') and r.get('kind') == 'SALE':
+                key = (r['local_day'], catalog[r['sku']]['category'])
+                category_totals[key] = category_totals.get(key, 0) + int(r['amount_paise'])
+        by_day = {}
+        for (day, category), amount in category_totals.items():
+            by_day[day] = by_day.get(day, 0) + amount
+        if by_day != {d['date']: int(d['sales_paise']) for d in days if int(d['sales_paise'])}:
+            raise SystemExit('STOP: category sales reconciliation failed')
+        category_days = [{'date': day, 'category': category, 'sales_paise': str(amount)}
+                         for (day, category), amount in sorted(category_totals.items())]
+        result['shops'][shop] = {'items': items, 'days': sorted(days, key=lambda d: d['date']),
+                                 'category_days': category_days}
     output = ROOT / 'frontend/public/demo-data.json'
     output.parent.mkdir(parents=True, exist_ok=True)
     output.write_text(json.dumps(result, ensure_ascii=False, separators=(',', ':')), encoding='utf-8')
