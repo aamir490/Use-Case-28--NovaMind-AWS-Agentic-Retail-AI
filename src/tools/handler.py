@@ -19,6 +19,7 @@ import boto3
 from boto3.dynamodb.conditions import Key
 
 from shared import keys
+from shared.auth import authorize_shop
 from shared.catalog import CatalogContractError, validate_paise, validate_quantity, validate_shop_id, validate_sku
 
 log = logging.getLogger()
@@ -241,6 +242,7 @@ def apply_inventory_movement(args: dict) -> dict:
     command_key = keys.command(shop, command_id)
     existing = table().get_item(Key=command_key).get("Item")
     lease_epoch = args.get("lease_epoch")
+    membership = None
     if lease_epoch is not None and (isinstance(lease_epoch, bool) or not isinstance(lease_epoch, int) or lease_epoch < 1):
         raise InventoryTransactionError("lease_epoch must be a positive integer")
     if existing:
@@ -254,6 +256,8 @@ def apply_inventory_movement(args: dict) -> dict:
             return {**existing["result"], "idempotent": True}
     elif lease_epoch is not None:
         raise StaleLeaseError("command lease does not exist")
+    if lease_epoch is not None:
+        membership = authorize_shop(table(), existing.get("actor_sub"), shop, "inventory.write")
 
     at = _occurred_at(args.get("occurred_at"))
     lease_checked_at = (_occurred_at(args.get("lease_checked_at")) if args.get("lease_checked_at") else
@@ -290,6 +294,11 @@ def apply_inventory_movement(args: dict) -> dict:
                                                "status": "COMPLETED", "result": result, "completed_at": at},
                                       "ConditionExpression": "attribute_not_exists(sk)"}})
     else:
+        transactions.append({"ConditionCheck": {
+            "TableName": table().name, "Key": keys.membership(membership.actor_sub, shop),
+            "ConditionExpression": "#state=:active AND #role IN (:owner,:editor)",
+            "ExpressionAttributeNames": {"#state": "state", "#role": "role"},
+            "ExpressionAttributeValues": {":active": "ACTIVE", ":owner": "owner", ":editor": "editor"}}})
         transactions.append({"Update": {"TableName": table().name, "Key": command_key,
                                          "UpdateExpression": "SET #status=:completed, #result=:result, completed_at=:at REMOVE GSI1PK, GSI1SK",
                                          "ConditionExpression": "#status=:processing AND lease_epoch=:epoch AND lease_expires_at>=:now",
@@ -312,6 +321,8 @@ def apply_inventory_movement(args: dict) -> dict:
                                         existing.get("lease_epoch") != lease_epoch or
                                         existing.get("lease_expires_at", "") < lease_checked_at):
             raise StaleLeaseError("stale or expired lease") from error
+        if lease_epoch is not None:
+            authorize_shop(table(), existing.get("actor_sub"), shop, "inventory.write")
         if kind == "SALE":
             raise InsufficientStockError("insufficient stock") from error
         raise InventoryTransactionError("inventory transaction rejected") from error

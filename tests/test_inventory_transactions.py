@@ -22,6 +22,7 @@ def transaction_shop(aws):
     tools._table = None
     table = aws["table"]
     table.put_item(Item={"pk": "SHOP#casa-01", "sk": "META", "currency": "INR", "timezone": "Asia/Kolkata"})
+    table.put_item(Item={**keys.membership("user-01", "casa-01"), "state": "ACTIVE", "role": "editor"})
     return table
 
 
@@ -120,7 +121,7 @@ def test_stale_fencing_epoch_cannot_commit_inventory_or_terminal_result(transact
     seed_inventory(transaction_shop, sku, 5)
     transaction_shop.put_item(Item={**keys.command("casa-01", command_id), "command_id": command_id,
                                      "status": "PROCESSING", "lease_epoch": 2,
-                                     "lease_expires_at": "2026-11-29T10:05:00Z", "result": None})
+                                     "lease_expires_at": "2026-11-29T10:05:00Z", "actor_sub": "user-01", "result": None})
     request = movement(command_id, "SALE", [{"sku": sku, "quantity": 1}])
     request.update(lease_epoch=1, lease_checked_at="2026-11-29T10:01:00Z")
 

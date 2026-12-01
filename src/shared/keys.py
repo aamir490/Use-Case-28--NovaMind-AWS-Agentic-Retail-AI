@@ -66,5 +66,9 @@ def idempotency(shop_id: str, key: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"IDEMPOTENCY#{key}"}
 
 
+def membership(user_sub: str, shop_id: str) -> dict:
+    return {"pk": f"USER#{user_sub}", "sk": f"SHOP#{shop_id}"}
+
+
 def event(shop_id: str, day: str, wamid: str, kind: str, product: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"EVT#{day}#{wamid}#{kind}#{product}"}

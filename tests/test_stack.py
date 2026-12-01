@@ -161,6 +161,23 @@ def test_tools_lambda_only_touches_shop_rows(tpl):
     assert len(roles) == 1
 
 
+def test_tools_role_can_read_and_condition_check_membership_only(tpl):
+    _, t = tpl
+    function = next(resource for resource in t.find_resources("AWS::Lambda::Function").values()
+                    if resource["Properties"]["Handler"] == "tools.handler.handler")
+    role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
+    policies = [policy for policy in t.find_resources("AWS::IAM::Policy").values()
+                if {"Ref": role_id} in policy["Properties"]["Roles"]]
+    statements = [statement for policy in policies
+                  for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
+    membership_reads = [statement for statement in statements if "dynamodb:GetItem" in str(statement["Action"])
+                        and "USER#*" in str(statement.get("Condition"))]
+    transactions = [statement for statement in statements if "dynamodb:TransactWriteItems" in str(statement["Action"])]
+    assert len(membership_reads) == 1
+    assert len(transactions) == 1 and all(prefix in str(transactions[0]["Condition"])
+                                          for prefix in ("SHOP#*", "USER#*"))
+
+
 def test_tools_are_behind_an_iam_mcp_gateway(tpl):
     _, t = tpl
     t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"AuthorizerType": "AWS_IAM", "ProtocolType": "MCP"})

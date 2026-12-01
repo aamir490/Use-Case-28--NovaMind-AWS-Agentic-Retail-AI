@@ -12,6 +12,7 @@ from boto3.dynamodb.conditions import Key
 from botocore.exceptions import ClientError
 
 from shared import keys
+from shared.auth import AuthorizationDenied, authorize_shop
 
 _table = None
 _sqs = None
@@ -38,6 +39,15 @@ class IdempotencyConflict(ValueError):
     pass
 
 
+def _request_permission(request: dict) -> str:
+    kind = request.get("kind")
+    if kind in {"SALE", "RESTOCK", "COUNT_ADJUSTMENT"}:
+        return "inventory.write"
+    if kind in {"QUESTION", "QUERY", "READ"}:
+        return "inventory.read"
+    raise AuthorizationDenied("unsupported command kind")
+
+
 def canonical_request(request: dict) -> tuple[dict, str]:
     if not isinstance(request, dict):
         raise ValueError("request must be an object")
@@ -60,8 +70,6 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
     """Conditionally persist before handoff; auth must validate supplied identity upstream."""
     if not re.fullmatch(r"[a-z0-9-]{1,40}", shop_id or ""):
         raise ValueError("invalid shop_id")
-    if not actor_sub or role not in {"owner", "editor", "viewer"}:
-        raise ValueError("invalid actor context")
     try:
         token = uuid.UUID(idempotency_key)
     except (ValueError, TypeError, AttributeError):
@@ -75,10 +83,11 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
     except (ValueError, TypeError, AttributeError):
         raise ValueError("command_id must be canonical UUID") from None
     normalized, request_hash = canonical_request(request)
+    membership = authorize_shop(table(), actor_sub, shop_id, _request_permission(normalized))
     key = keys.command(shop_id, command_id)
     idempotency = keys.idempotency(shop_id, idempotency_key)
     _, now = _timestamp()
-    item = {**key, "command_id": command_id, "shop_id": shop_id, "actor_sub": actor_sub, "role": role,
+    item = {**key, "command_id": command_id, "shop_id": shop_id, "actor_sub": actor_sub, "role": membership.role,
             "request": normalized, "request_hash": request_hash, "status": "ACCEPTED",
             "publish_state": "PENDING", "publish_attempts": 0, "lease_epoch": 0,
             "GSI1PK": "RECON#PUBLISH", "GSI1SK": f"{now}#{command_id}", "next_attempt_at": now,
@@ -86,6 +95,10 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
     idem_item = {**idempotency, "command_id": command_id, "request_hash": request_hash}
     try:
         table().meta.client.transact_write_items(TransactItems=[
+            {"ConditionCheck": {"TableName": table().name, "Key": keys.membership(actor_sub, shop_id),
+                                "ConditionExpression": "#state=:active AND #role=:role",
+                                "ExpressionAttributeNames": {"#state": "state", "#role": "role"},
+                                "ExpressionAttributeValues": {":active": "ACTIVE", ":role": membership.role}}},
             {"Put": {"TableName": table().name, "Item": item,
                       "ConditionExpression": "attribute_not_exists(pk)"}},
             {"Put": {"TableName": table().name, "Item": idem_item,

@@ -17,6 +17,8 @@ def command_aws(aws):
     commands._table = None
     commands._sqs = None
     os.environ["COMMAND_QUEUE_URL"] = aws["queue"]
+    aws["table"].put_item(Item={**keys.membership("user-01", "casa-01"),
+                                  "state": "ACTIVE", "role": "editor"})
     return commands, aws["table"], aws["queue"]
 
 

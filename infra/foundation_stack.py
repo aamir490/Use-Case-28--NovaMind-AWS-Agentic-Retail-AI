@@ -136,6 +136,8 @@ class FoundationStack(Stack):
         whatsapp.grant_read(dispatcher)                                         # the WhatsApp token to reply
         # tools: read and write shop rows only (stock + events, in transactions), no scans, no deletes
         tools.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query", "dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"]))
+        tools.add_to_role_policy(rows(["dynamodb:GetItem"], ["USER#"]))
+        tools.add_to_role_policy(rows(["dynamodb:TransactWriteItems"], ["SHOP#", "USER#"]))
         command_publisher.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
         command_queue.grant_send_messages(command_publisher)
         command_reconciler.add_to_role_policy(rows(["dynamodb:UpdateItem"], ["SHOP#"]))
