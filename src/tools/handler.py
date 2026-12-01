@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import boto3
 from boto3.dynamodb.conditions import Key
 
-from shared import keys
+from shared import keys, retail_analytics
 from shared.auth import AuthorizationDenied, authorize_shop
 from shared.catalog import CatalogContractError, validate_paise, validate_shop_id
 from shared.mutations import normalize_mutation, proposal_hash
@@ -428,9 +428,14 @@ def retail_handler(event, context):
     try:
         custom = getattr(getattr(context, "client_context", None), "custom", None) or {}
         name = custom.get("bedrockAgentCoreToolName", "").split("___")[-1]
-        if name not in {"get_inventory", "get_sales_summary"} or not isinstance(event, dict):
+        if name not in {"get_inventory", "get_sales_summary", "find_products", "get_reorder_insights"} or not isinstance(event, dict):
             return {"error": "unsupported tool"}
         shop = _retail_context(event)
+        if name == "find_products":
+            return _json_safe(retail_analytics.find_products(table(), shop, event.get("query")))
+        if name == "get_reorder_insights":
+            last_complete_day = date.fromisoformat(shop_day(shop, "")) - timedelta(days=1)
+            return _json_safe(retail_analytics.reorder_insights(table(), shop, last_complete_day, event.get("sku")))
         if name == "get_inventory":
             sku = event.get("sku")
             if sku:
@@ -444,15 +449,6 @@ def retail_handler(event, context):
             return _json_safe({"items": [{"sku": x["sk"].removeprefix("INV#"), "quantity": x["quantity"]}
                                         for x in page.get("Items", [])], "truncated": bool(page.get("LastEvaluatedKey"))})
         start, end = date.fromisoformat(event["from_date"]), date.fromisoformat(event["to_date"])
-        if not 0 <= (end - start).days <= 30:
-            return {"error": "invalid date range (maximum 31 days)"}
-        days = []
-        for offset in range((end - start).days + 1):
-            day = (start + timedelta(days=offset)).isoformat()
-            item = table().get_item(Key=keys.daily_shop_aggregate(shop, day), ConsistentRead=True).get("Item")
-            if item:
-                days.append({"date": day, "sold_quantity": item.get("sold_quantity", 0),
-                             "sales_paise": item.get("sales_paise", 0)})
-        return _json_safe({"days": days, "currency": "INR"})
+        return _json_safe(retail_analytics.sales_summary(table(), shop, start, end, event.get("sku")))
     except (AuthorizationDenied, ValueError, KeyError, TypeError):
         return {"error": "request denied or invalid"}

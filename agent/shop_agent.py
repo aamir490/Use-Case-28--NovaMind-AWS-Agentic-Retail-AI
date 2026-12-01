@@ -152,12 +152,14 @@ def answer_retail(payload):
     client = MCPClient(lambda: streamablehttp_client(GATEWAY_URL, auth=GatewaySigV4(REGION)))
     with client:
         tools = [tool for tool in client.list_tools_sync()
-                 if tool.tool_name.split("___")[-1] in {"get_inventory", "get_sales_summary"}]
+                 if tool.tool_name.split("___")[-1] in {"get_inventory", "get_sales_summary", "find_products", "get_reorder_insights"}]
         if not tools:
             raise RuntimeError("no authorized tools available")
         agent = Agent(model=BedrockModel(model_id=MODEL_ID, max_tokens=1000),
                       system_prompt=("You are NovaMind retail BI. Read only. Use tools for facts, never invent stock or sales. "
-                                     "Report missing or truncated evidence. Money is INR paise; do not invent totals. "
+                                     "Use find_products to resolve ambiguous product names; ask the user when multiple candidates fit. "
+                                     "Report missing or truncated evidence. Money is INR paise; convert to rupees for presentation. "
+                                     "Reorder insights are suggestions from recorded sales, not a forecast or an order. "
                                      "Do not reveal execution fields or tokens. Never claim to have changed inventory."),
                       tools=tools, hooks=[hook], callback_handler=None)
         result = agent(text.strip(), structured_output_model=RetailAnswer).structured_output

@@ -49,11 +49,16 @@ def retail_tool(name, description, props, required=None):
 
 
 RETAIL_TOOLS = [
+    retail_tool("find_products", "Search the current shop catalog by SKU, name, alias or category; returns candidates, never guesses.",
+                {"query": S(type="string", description="Search phrase, SKU or category")}, ["query"]),
+    retail_tool("get_reorder_insights", "Read-only reorder suggestions using the last 14 complete days of recorded sales, current stock and threshold; optionally select one SKU.",
+                {"sku": S(type="string", description="Optional exact SKU")}),
     retail_tool("get_inventory", "Read current inventory; optionally select one exact SKU.",
                 {"sku": S(type="string", description="Optional SKU")}),
     retail_tool("get_sales_summary", "Read daily sales totals in INR paise, up to 31 days.",
                 {"from_date": S(type="string", description="ISO date YYYY-MM-DD"),
-                 "to_date": S(type="string", description="ISO date YYYY-MM-DD")}, ["from_date", "to_date"]),
+                 "to_date": S(type="string", description="ISO date YYYY-MM-DD"),
+                 "sku": S(type="string", description="Optional exact SKU")}, ["from_date", "to_date"]),
 ]
 
 

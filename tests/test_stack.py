@@ -284,7 +284,7 @@ def test_tools_are_behind_an_iam_mcp_gateway(tpl):
     t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"AuthorizerType": "AWS_IAM", "ProtocolType": "MCP"})
     target = next(iter(t.find_resources("AWS::BedrockAgentCore::GatewayTarget").values()))["Properties"]
     tools = target["TargetConfiguration"]["Mcp"]["Lambda"]["ToolSchema"]["InlinePayload"]
-    assert {x["Name"] for x in tools} == {"get_inventory", "get_sales_summary"}
+    assert {x["Name"] for x in tools} == {"get_inventory", "get_sales_summary", "find_products", "get_reorder_insights"}
     for x in tools:                                  # the system ids are never required from the model
         assert not {"shop_id", "command_id", "lease_epoch", "execution_token"} & set(x["InputSchema"].get("Required", []))
 
