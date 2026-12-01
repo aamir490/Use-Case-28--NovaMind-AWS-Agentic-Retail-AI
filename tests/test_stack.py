@@ -175,6 +175,41 @@ def test_spa_routes_require_a_scoped_cognito_jwt(tpl):
         "AuthorizationType": "JWT",
         "AuthorizationScopes": ["novamind-retail-api/shops.read"],
     })
+
+
+def test_web_api_routes_use_the_jwt_authorizer_and_minimum_scopes(tpl):
+    _, t = tpl
+    routes = {route["Properties"]["RouteKey"]: route["Properties"]
+              for route in t.find_resources("AWS::ApiGatewayV2::Route").values()}
+    expected = {
+        "GET /v1/shops": "novamind-retail-api/shops.read",
+        "GET /v1/shops/{shop_id}/inventory": "novamind-retail-api/inventory.read",
+        "GET /v1/shops/{shop_id}/sales-summary": "novamind-retail-api/inventory.read",
+        "POST /v1/shops/{shop_id}/commands": "novamind-retail-api/inventory.write",
+        "GET /v1/shops/{shop_id}/commands/{command_id}": "novamind-retail-api/inventory.read",
+    }
+    for route, scope in expected.items():
+        assert routes[route]["AuthorizationType"] == "JWT"
+        assert routes[route]["AuthorizationScopes"] == [scope]
+
+
+def test_web_api_has_only_scoped_dynamodb_permissions(tpl):
+    _, t = tpl
+    function = next(item for item in t.find_resources("AWS::Lambda::Function").values()
+                    if item["Properties"]["Handler"] == "webapi.handler.handler")
+    role_id = function["Properties"]["Role"]["Fn::GetAtt"][0]
+    statements = [statement for policy in t.find_resources("AWS::IAM::Policy").values()
+                  if {"Ref": role_id} in policy["Properties"]["Roles"]
+                  for statement in policy["Properties"]["PolicyDocument"]["Statement"]]
+    actions = {action for statement in statements for action in
+               (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])}
+    assert actions >= {"dynamodb:GetItem", "dynamodb:Query", "dynamodb:TransactWriteItems"}
+    assert not actions & {"dynamodb:Scan", "dynamodb:PutItem", "dynamodb:UpdateItem", "dynamodb:DeleteItem"}
+    for statement in statements:
+        if any(action.startswith("dynamodb:") for action in (statement["Action"] if isinstance(statement["Action"], list) else [statement["Action"]])):
+            assert all(prefix in str(statement["Condition"]) for prefix in ("SHOP#*", "USER#*"))
+
+
 def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
     stage, t = tpl
     t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {

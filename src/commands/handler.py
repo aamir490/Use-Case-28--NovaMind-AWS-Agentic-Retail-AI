@@ -66,7 +66,8 @@ def _timestamp(value: str | None = None) -> tuple[datetime, str]:
 
 
 def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: str,
-                   request: dict, command_id: str | None = None) -> dict:
+                   request: dict, command_id: str | None = None,
+                   await_confirmation: bool = False) -> dict:
     """Conditionally persist before handoff; auth must validate supplied identity upstream."""
     if not re.fullmatch(r"[a-z0-9-]{1,40}", shop_id or ""):
         raise ValueError("invalid shop_id")
@@ -76,7 +77,10 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
         raise ValueError("Idempotency-Key must be a UUID") from None
     if str(token) != idempotency_key:
         raise ValueError("Idempotency-Key must be canonical UUID")
-    command_id = command_id or idempotency_key
+    # The browser idempotency key is actor-scoped and must never double as a
+    # DynamoDB transaction token or command primary key.  Two users may choose
+    # the same UUID concurrently without sharing a command or transaction.
+    command_id = command_id or str(uuid.uuid4())
     try:
         if str(uuid.UUID(command_id)) != command_id:
             raise ValueError
@@ -85,13 +89,16 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
     normalized, request_hash = canonical_request(request)
     membership = authorize_shop(table(), actor_sub, shop_id, _request_permission(normalized))
     key = keys.command(shop_id, command_id)
-    idempotency = keys.idempotency(shop_id, idempotency_key)
+    idempotency = keys.idempotency(shop_id, idempotency_key, actor_sub)
     _, now = _timestamp()
+    status = "AWAITING_CONFIRMATION" if await_confirmation else "ACCEPTED"
+    publish_state = "NOT_REQUESTED" if await_confirmation else "PENDING"
     item = {**key, "command_id": command_id, "shop_id": shop_id, "actor_sub": actor_sub, "role": membership.role,
-            "request": normalized, "request_hash": request_hash, "status": "ACCEPTED",
-            "publish_state": "PENDING", "publish_attempts": 0, "lease_epoch": 0,
-            "GSI1PK": "RECON#PUBLISH", "GSI1SK": f"{now}#{command_id}", "next_attempt_at": now,
+            "request": normalized, "request_hash": request_hash, "status": status,
+            "publish_state": publish_state, "publish_attempts": 0, "lease_epoch": 0,
             "created_at": now, "updated_at": now, "result": None}
+    if not await_confirmation:
+        item.update({"GSI1PK": "RECON#PUBLISH", "GSI1SK": f"{now}#{command_id}", "next_attempt_at": now})
     idem_item = {**idempotency, "command_id": command_id, "request_hash": request_hash}
     try:
         table().meta.client.transact_write_items(TransactItems=[
@@ -111,7 +118,7 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
             if prior.get("request_hash") != request_hash:
                 raise IdempotencyConflict("Idempotency-Key reused with a different request") from None
             existing = table().get_item(Key=keys.command(shop_id, prior["command_id"])).get("Item")
-            if existing:
+            if existing and existing.get("actor_sub") == actor_sub:
                 return existing
         raise
 

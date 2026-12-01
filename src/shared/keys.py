@@ -62,8 +62,10 @@ def daily_shop_aggregate(shop_id: str, day: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"AGG#DAY#{day}"}
 
 
-def idempotency(shop_id: str, key: str) -> dict:
-    return {"pk": f"SHOP#{shop_id}", "sk": f"IDEMPOTENCY#{key}"}
+def idempotency(shop_id: str, key: str, actor_sub: str | None = None) -> dict:
+    """Scope browser idempotency keys to their authenticated command owner."""
+    suffix = f"{actor_sub}#{key}" if actor_sub else key
+    return {"pk": f"SHOP#{shop_id}", "sk": f"IDEMPOTENCY#{suffix}"}
 
 
 def membership(user_sub: str, shop_id: str) -> dict:

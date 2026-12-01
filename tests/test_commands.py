@@ -59,9 +59,9 @@ def test_duplicate_command_delivery_reuses_one_durable_ledger_entry(command_aws)
     duplicate = create(commands, token, {"lines": [{"quantity": 2, "sku": "SKU-MILK-001"}], "kind": "RESTOCK"})
 
     assert duplicate == first
-    assert table.get_item(Key=keys.command("casa-01", token))["Item"]["request_hash"] == first["request_hash"]
-    pointer = table.get_item(Key=keys.idempotency("casa-01", token))["Item"]
-    assert pointer == {**keys.idempotency("casa-01", token), "command_id": token,
+    assert table.get_item(Key=keys.command("casa-01", first["command_id"]))["Item"]["request_hash"] == first["request_hash"]
+    pointer = table.get_item(Key=keys.idempotency("casa-01", token, "user-01"))["Item"]
+    assert pointer == {**keys.idempotency("casa-01", token, "user-01"), "command_id": first["command_id"],
                        "request_hash": first["request_hash"]}
 
 
@@ -72,15 +72,27 @@ def test_conflicting_request_payload_is_rejected(command_aws):
 
     with pytest.raises(commands.IdempotencyConflict):
         create(commands, token, {"kind": "SALE", "quantity": 2})
-    assert table.get_item(Key=keys.command("casa-01", token))["Item"]["request_hash"] == original["request_hash"]
+    assert table.get_item(Key=keys.command("casa-01", original["command_id"]))["Item"]["request_hash"] == original["request_hash"]
+
+
+def test_same_browser_key_from_different_actors_creates_distinct_commands(command_aws):
+    commands, table, _queue = command_aws
+    table.put_item(Item={**keys.membership("user-02", "casa-01"), "state": "ACTIVE", "role": "editor"})
+    token = str(uuid4())
+    first = create(commands, token)
+    second = commands.create_command(shop_id="casa-01", actor_sub="user-02", role="editor",
+                                     idempotency_key=token, request={"kind": "SALE", "quantity": 1})
+    assert first["command_id"] != second["command_id"]
+    assert table.get_item(Key=keys.idempotency("casa-01", token, "user-01"))["Item"]["command_id"] == first["command_id"]
+    assert table.get_item(Key=keys.idempotency("casa-01", token, "user-02"))["Item"]["command_id"] == second["command_id"]
 
 
 def test_terminal_result_is_reused_by_a_duplicate_request(command_aws):
     commands, _table, _queue = command_aws
     token = str(uuid4())
     request = {"kind": "QUESTION", "text": "stock summary"}
-    create(commands, token, request)
-    terminal = commands.update_command("casa-01", token, status="COMPLETED",
+    command = create(commands, token, request)
+    terminal = commands.update_command("casa-01", command["command_id"], status="COMPLETED",
                                        result={"ok": True, "summary": "Stored result"})
 
     reused = create(commands, token, request)
@@ -93,7 +105,7 @@ def test_command_is_durable_before_any_queue_delivery(command_aws):
     token = str(uuid4())
     command = create(commands, token)
 
-    stored = table.get_item(Key=keys.command("casa-01", token))["Item"]
+    stored = table.get_item(Key=keys.command("casa-01", command["command_id"]))["Item"]
     messages = boto3.client("sqs").receive_message(QueueUrl=queue_url, MaxNumberOfMessages=10).get("Messages", [])
     assert stored["command_id"] == command["command_id"]
     assert stored["status"] == "ACCEPTED" and stored["publish_state"] == "PENDING"
@@ -103,35 +115,35 @@ def test_command_is_durable_before_any_queue_delivery(command_aws):
 def test_concurrent_claim_is_rejected_and_expired_lease_advances_epoch(command_aws):
     commands, table, _queue = command_aws
     token = str(uuid4())
-    create(commands, token)
-    table.update_item(Key=keys.command("casa-01", token),
+    command = create(commands, token)
+    table.update_item(Key=keys.command("casa-01", command["command_id"]),
                       UpdateExpression="SET publish_state=:published",
                       ExpressionAttributeValues={":published": "PUBLISHED"})
 
-    first = commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:00Z", lease_seconds=60)
+    first = commands.acquire_lease("casa-01", command["command_id"], now="2026-12-01T10:00:00Z", lease_seconds=60)
     with pytest.raises(ClientError):
-        commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:30Z", lease_seconds=60)
-    second = commands.acquire_lease("casa-01", token, now="2026-12-01T10:01:01Z", lease_seconds=60)
+        commands.acquire_lease("casa-01", command["command_id"], now="2026-12-01T10:00:30Z", lease_seconds=60)
+    second = commands.acquire_lease("casa-01", command["command_id"], now="2026-12-01T10:01:01Z", lease_seconds=60)
     assert (first["lease_epoch"], second["lease_epoch"]) == (1, 2)
 
 
 def test_terminal_update_rejects_stale_worker_and_preserves_result(command_aws):
     commands, table, _queue = command_aws
     token = str(uuid4())
-    create(commands, token)
-    table.update_item(Key=keys.command("casa-01", token), UpdateExpression="SET publish_state=:published",
+    command = create(commands, token)
+    table.update_item(Key=keys.command("casa-01", command["command_id"]), UpdateExpression="SET publish_state=:published",
                       ExpressionAttributeValues={":published": "PUBLISHED"})
-    lease = commands.acquire_lease("casa-01", token, now="2026-12-01T10:00:00Z", lease_seconds=120)
+    lease = commands.acquire_lease("casa-01", command["command_id"], now="2026-12-01T10:00:00Z", lease_seconds=120)
 
     with pytest.raises(ClientError):
-        commands.update_command("casa-01", token, status="COMPLETED", result={"ok": False},
+        commands.update_command("casa-01", command["command_id"], status="COMPLETED", result={"ok": False},
                                 lease_epoch=lease["lease_epoch"] - 1, now="2026-12-01T10:01:00Z")
-    completed = commands.update_command("casa-01", token, status="COMPLETED", result={"ok": True},
+    completed = commands.update_command("casa-01", command["command_id"], status="COMPLETED", result={"ok": True},
                                         lease_epoch=lease["lease_epoch"], now="2026-12-01T10:01:00Z")
     with pytest.raises(ClientError):
-        commands.update_command("casa-01", token, status="FAILED", result={"ok": False},
+        commands.update_command("casa-01", command["command_id"], status="FAILED", result={"ok": False},
                                 lease_epoch=lease["lease_epoch"], now="2026-12-01T10:01:01Z")
-    assert completed["result"] == table.get_item(Key=keys.command("casa-01", token))["Item"]["result"] == {"ok": True}
+    assert completed["result"] == table.get_item(Key=keys.command("casa-01", command["command_id"]))["Item"]["result"] == {"ok": True}
 
 
 @pytest.fixture

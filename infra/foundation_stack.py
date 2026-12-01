@@ -157,6 +157,10 @@ class FoundationStack(Stack):
             self, "AuthApi", handler="auth.handler.session", timeout=Duration.seconds(10),
             log_group=log_group("AuthApi"), **common,
         )
+        web_api = lambda_.Function(
+            self, "WebApi", handler="webapi.handler.handler", timeout=Duration.seconds(30),
+            log_group=log_group("WebApi"), environment={"TABLE_NAME": table.table_name}, **common,
+        )
         events.Rule(
             self, "CommandReconciliationSchedule", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
             targets=[event_targets.LambdaFunction(command_reconciler)],
@@ -198,6 +202,10 @@ class FoundationStack(Stack):
             conditions={"ForAllValues:StringLike": {"dynamodb:LeadingKeys": ["RECON#*"]}},
         ))
         command_queue.grant_send_messages(command_reconciler)
+        # The browser API can only resolve current memberships, read shop data,
+        # and atomically create a durable command plus idempotency record.
+        web_api.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:Query"], ["SHOP#", "USER#"]))
+        web_api.add_to_role_policy(rows(["dynamodb:TransactWriteItems"], ["SHOP#", "USER#"]))
 
         api = apigw.HttpApi(self, "Webhook", description=f"corner-shop-ai {stage} WhatsApp webhook")
         hook = integrations.HttpLambdaIntegration("IngestIntegration", ingest)
@@ -212,6 +220,31 @@ class FoundationStack(Stack):
             integration=integrations.HttpLambdaIntegration("AuthSessionIntegration", auth_api),
             authorizer=jwt_authorizer,
             authorization_scopes=["novamind-retail-api/shops.read"],
+        )
+        api.add_routes(
+            path="/v1/shops", methods=[apigw.HttpMethod.GET],
+            integration=integrations.HttpLambdaIntegration("ShopListIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/shops.read"],
+        )
+        api.add_routes(
+            path="/v1/shops/{shop_id}/inventory", methods=[apigw.HttpMethod.GET],
+            integration=integrations.HttpLambdaIntegration("InventoryIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.read"],
+        )
+        api.add_routes(
+            path="/v1/shops/{shop_id}/sales-summary", methods=[apigw.HttpMethod.GET],
+            integration=integrations.HttpLambdaIntegration("SalesSummaryIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.read"],
+        )
+        api.add_routes(
+            path="/v1/shops/{shop_id}/commands", methods=[apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("CommandSubmissionIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.write"],
+        )
+        api.add_routes(
+            path="/v1/shops/{shop_id}/commands/{command_id}", methods=[apigw.HttpMethod.GET],
+            integration=integrations.HttpLambdaIntegration("CommandStatusIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.read"],
         )
 
         cw.Alarm(self, "DLQNotEmpty", metric=dlq.metric_approximate_number_of_messages_visible(period=Duration.minutes(5)),
