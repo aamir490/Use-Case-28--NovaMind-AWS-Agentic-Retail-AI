@@ -215,6 +215,20 @@ def handler(event, context):
         if route == "GET /v1/shops":
             return _response(200, _list_shops(actor_sub))
         shop_id = _shop_id(event)
+        if route in {"GET /v1/shops/{shop_id}/preferences", "PUT /v1/shops/{shop_id}/preferences"}:
+            from shared import retail_memory
+            authorize_shop(table(), actor_sub, shop_id, "inventory.read")
+            if not retail_memory.enabled():
+                return _error(404, "memory disabled")
+            if route.startswith("PUT "):
+                body = _body(event)
+                if set(body) != {"preferences"}:
+                    raise ValueError("invalid preferences")
+                prefs = retail_memory.save_preferences(table(), actor_sub, shop_id, body["preferences"])
+            else:
+                prefs = retail_memory.read_preferences(table(), actor_sub, shop_id)
+            authorize_shop(table(), actor_sub, shop_id, "inventory.read")
+            return _response(200, {"preferences": prefs, "retention_days": retail_memory.RETENTION_DAYS})
         if route == "GET /v1/shops/{shop_id}/inventory":
             return _response(200, _inventory(actor_sub, shop_id, event))
         if route == "GET /v1/shops/{shop_id}/sales-summary":

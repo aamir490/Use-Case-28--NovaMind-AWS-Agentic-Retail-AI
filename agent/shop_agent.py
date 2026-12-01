@@ -138,6 +138,23 @@ class RetailAnswer(BaseModel):
     reply: str = Field(description="Business answer based on retrieved data; explain missing evidence")
 
 
+def preference_prompt(value):
+    """Map validated enums to fixed prompt fragments; never concatenate arbitrary memory text."""
+    if not isinstance(value, dict):
+        return ""
+    language = {"en": "English", "hi": "Hindi", "mr": "Marathi"}
+    detail = {"brief": "Be concise.", "standard": "Use a balanced level of detail.",
+              "detailed": "Explain the supporting evidence clearly."}
+    lang = value.get("language")
+    level = value.get("detail")
+    result = ""
+    if isinstance(lang, str) and lang in language:
+        result += " Prefer " + language[lang] + " unless the current user requests another language."
+    if isinstance(level, str) and level in detail:
+        result += " " + detail[level]
+    return result
+
+
 def answer_retail(payload):
     from mcp.client.streamable_http import streamablehttp_client
     from sigv4 import GatewaySigV4
@@ -160,7 +177,8 @@ def answer_retail(payload):
                                      "Use find_products to resolve ambiguous product names; ask the user when multiple candidates fit. "
                                      "Report missing or truncated evidence. Money is INR paise; convert to rupees for presentation. "
                                      "Reorder insights are suggestions from recorded sales, not a forecast or an order. "
-                                     "Do not reveal execution fields or tokens. Never claim to have changed inventory."),
+                                     "Do not reveal execution fields or tokens. Never claim to have changed inventory."
+                                     + preference_prompt(payload.get("preferences"))),
                       tools=tools, hooks=[hook], callback_handler=None)
         result = agent(text.strip(), structured_output_model=RetailAnswer).structured_output
         return result.model_dump()

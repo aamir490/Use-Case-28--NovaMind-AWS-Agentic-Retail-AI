@@ -334,3 +334,37 @@ def test_novamind_resource_names_and_log_retention(tpl):
     named = [r["Properties"] for r in groups.values() if str(r["Properties"].get("LogGroupName", "")).startswith("/aws/lambda/" + prefix)]
     assert len(named) == 7
     assert all(r["RetentionInDays"] == 7 for r in named)
+
+
+
+def test_memory_disabled_by_default(tpl):
+    _, t = tpl
+    t.resource_count_is("AWS::BedrockAgentCore::Memory", 0)
+    assert "RETAIL_MEMORY_ID" not in json.dumps(t.to_json())
+
+
+def test_memory_opt_in_is_scoped_and_has_short_retention(tmp_path):
+    (tmp_path / "main.py").write_text("print('agent')")
+    app = cdk.App(context={"enableMemory": "true"})
+    t = Template.from_stack(FoundationStack(app, "MemoryDev", stage="dev", agent_code=str(tmp_path)))
+    t.resource_count_is("AWS::BedrockAgentCore::Memory", 1)
+    t.has_resource_properties("AWS::BedrockAgentCore::Memory", {
+        "Name": "novamind_retail_dev_preferences", "EventExpiryDuration": 7})
+    resources = t.find_resources("AWS::BedrockAgentCore::Memory")
+    memory_id, resource = next(iter(resources.items()))
+    assert "MemoryStrategies" not in resource["Properties"]
+    for method in ("GET", "PUT"):
+        t.has_resource_properties("AWS::ApiGatewayV2::Route", {
+            "RouteKey": f"{method} /v1/shops/{{shop_id}}/preferences", "AuthorizationType": "JWT",
+            "AuthorizationScopes": ["novamind-retail-api/inventory.read"]})
+    for handler, expected in [("dispatcher.handler.command_handler", {"bedrock-agentcore:ListEvents"}),
+                              ("webapi.handler.handler", {"bedrock-agentcore:ListEvents", "bedrock-agentcore:CreateEvent"})]:
+        statements = _role_statements(t, handler)
+        memory_statements = [s for s in statements if "bedrock-agentcore:ListEvents" in str(s["Action"])]
+        assert len(memory_statements) == 1
+        s = memory_statements[0]
+        assert set(s["Action"] if isinstance(s["Action"], list) else [s["Action"]]) == expected
+        assert s["Resource"] == {"Ref": memory_id}
+    assert not any("bedrock-agentcore:ListEvents" in str(s["Action"]) for s in _role_statements(t, "tools.handler.retail_handler"))
+    prod = Template.from_stack(FoundationStack(__import__("aws_cdk").App(), "MemoryProd", stage="prod", agent_code=str(tmp_path)))
+    prod.resource_count_is("AWS::BedrockAgentCore::Memory", 0)

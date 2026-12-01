@@ -3,7 +3,7 @@
 WhatsApp -> API Gateway (HTTP API) -> Ingest Lambda -> SQS FIFO (+ DLQ) -> Dispatcher Lambda -> DynamoDB
 Secrets in Secrets Manager. Least-privilege IAM. Part 3: the dispatcher asks the agent on AgentCore Runtime and replies.
 """
-from aws_cdk import CfnOutput, Duration, RemovalPolicy, Stack
+from aws_cdk import CfnOutput, CfnResource, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_apigatewayv2_authorizers as apigw_authorizers
 from aws_cdk import aws_apigatewayv2_integrations as integrations
@@ -212,6 +212,22 @@ class FoundationStack(Stack):
         web_api.add_to_role_policy(rows(["dynamodb:PutItem", "dynamodb:UpdateItem"], ["SHOP#"], transaction=True))
         web_api.add_to_role_policy(rows(["dynamodb:ConditionCheckItem"], ["USER#"], transaction=True))
 
+        # Opt-in dev-only experiment: no automatic extraction or raw chat retention.
+        memory_enabled = stage == "dev" and self.node.try_get_context("enableMemory") in (True, "true")
+        if memory_enabled:
+            memory = CfnResource(self, "PreferenceMemory", type="AWS::BedrockAgentCore::Memory", properties={
+                "Name": "novamind_retail_dev_preferences", "EventExpiryDuration": 7,
+                "Description": "Opt-in curated presentation preferences only"})
+            memory.apply_removal_policy(RemovalPolicy.DESTROY)
+            memory_id = memory.get_att("MemoryId").to_string()
+            for fn in (dispatcher, web_api):
+                fn.add_environment("RETAIL_MEMORY_ID", memory_id)
+            dispatcher.add_to_role_policy(iam.PolicyStatement(
+                actions=["bedrock-agentcore:ListEvents"], resources=[memory.ref]))
+            web_api.add_to_role_policy(iam.PolicyStatement(
+                actions=["bedrock-agentcore:ListEvents", "bedrock-agentcore:CreateEvent"], resources=[memory.ref]))
+            CfnOutput(self, "PreferenceMemoryId", value=memory_id)
+
         api = apigw.HttpApi(self, "Webhook", api_name=f"{prefix}-api", description=f"NovaMind retail {stage} API")
         # Legacy WhatsApp resources are retained temporarily but no public route is exposed.
         jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
@@ -219,6 +235,12 @@ class FoundationStack(Stack):
             jwt_issuer=f"https://cognito-idp.{self.region}.amazonaws.com/{user_pool.user_pool_id}",
             jwt_audience=[spa_client.user_pool_client_id],
         )
+        if memory_enabled:
+            api.add_routes(path="/v1/shops/{shop_id}/preferences",
+                           methods=[apigw.HttpMethod.GET, apigw.HttpMethod.PUT],
+                           integration=integrations.HttpLambdaIntegration("PreferenceIntegration", web_api),
+                           authorizer=jwt_authorizer,
+                           authorization_scopes=["novamind-retail-api/inventory.read"])
         api.add_routes(
             path="/v1/session", methods=[apigw.HttpMethod.GET],
             integration=integrations.HttpLambdaIntegration("AuthSessionIntegration", auth_api),

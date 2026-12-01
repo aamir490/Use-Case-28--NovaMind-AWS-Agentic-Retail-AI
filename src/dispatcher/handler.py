@@ -122,6 +122,15 @@ def _ask_retail(command):
     payload = {"mode": "retail_question", "text": command["request"]["text"],
                "shop_id": command["shop_id"], "command_id": command["command_id"],
                "lease_epoch": str(command["lease_epoch"]), "execution_token": command["execution_token"]}
+    from shared import retail_memory
+    if retail_memory.enabled():
+        try:
+            from commands import handler as commands
+            payload["preferences"] = retail_memory.read_preferences(
+                commands.table(), command["actor_sub"], command["shop_id"])
+        except Exception:
+            # Memory is optional. Never use stale cached data or log its contents.
+            log.warning("retail preference lookup unavailable")
     response = _agent.invoke_agent_runtime(agentRuntimeArn=os.environ["AGENT_RUNTIME_ARN"],
                                            runtimeSessionId=session, contentType="application/json",
                                            accept="application/json", payload=json.dumps(payload).encode())
