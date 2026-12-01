@@ -32,5 +32,15 @@ def stock(shop_id: str, product: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"STOCK#{product}"}
 
 
+def sku(shop_id: str, sku_id: str) -> dict:
+    """Immutable catalog product key; sku_id is never derived from a display name."""
+    return {"pk": f"SHOP#{shop_id}", "sk": f"SKU#{sku_id}"}
+
+
+def alias(shop_id: str, normalized_alias: str) -> dict:
+    """Shop-local alias key. A conditional put will make this mapping unique."""
+    return {"pk": f"SHOP#{shop_id}", "sk": f"ALIAS#{normalized_alias}"}
+
+
 def event(shop_id: str, day: str, wamid: str, kind: str, product: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"EVT#{day}#{wamid}#{kind}#{product}"}
