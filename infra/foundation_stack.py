@@ -242,6 +242,11 @@ class FoundationStack(Stack):
             authorization_scopes=["novamind-retail-api/inventory.write"],
         )
         api.add_routes(
+            path="/v1/shops/{shop_id}/commands/{command_id}/confirm", methods=[apigw.HttpMethod.POST],
+            integration=integrations.HttpLambdaIntegration("CommandConfirmationIntegration", web_api), authorizer=jwt_authorizer,
+            authorization_scopes=["novamind-retail-api/inventory.write"],
+        )
+        api.add_routes(
             path="/v1/shops/{shop_id}/commands/{command_id}", methods=[apigw.HttpMethod.GET],
             integration=integrations.HttpLambdaIntegration("CommandStatusIntegration", web_api), authorizer=jwt_authorizer,
             authorization_scopes=["novamind-retail-api/inventory.read"],

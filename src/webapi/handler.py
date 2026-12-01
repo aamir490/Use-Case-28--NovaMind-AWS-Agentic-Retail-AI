@@ -132,6 +132,12 @@ def _validate_command(body: dict) -> dict:
     return {"kind": kind, "lines": normalized}
 
 
+def _proposal_hash(body: dict) -> str:
+    if set(body) != {"proposal_hash"} or not isinstance(body["proposal_hash"], str):
+        raise ValueError("confirmation must contain only proposal_hash")
+    return body["proposal_hash"]
+
+
 def _idempotency_key(event: dict) -> str:
     headers = event.get("headers") or {}
     value = next((item for name, item in headers.items() if name.lower() == "idempotency-key"), None)
@@ -218,6 +224,10 @@ def handler(event, context):
             command = commands.create_command(shop_id=shop_id, actor_sub=actor_sub, role="ignored",
                                               idempotency_key=_idempotency_key(event), request=_validate_command(_body(event)),
                                               command_id=str(uuid4()), await_confirmation=True)
+            return _response(202, {key: command[key] for key in ("command_id", "status", "proposal",
+                                                                  "proposal_hash", "confirmation_expires_at")})
+        if route == "POST /v1/shops/{shop_id}/commands/{command_id}/confirm":
+            command = commands.confirm_command(shop_id, _command_id(event), actor_sub, _proposal_hash(_body(event)))
             return _response(202, {"command_id": command["command_id"], "status": command["status"]})
         if route == "GET /v1/shops/{shop_id}/commands/{command_id}":
             authorize_shop(table(), actor_sub, shop_id, "inventory.read")
@@ -230,6 +240,8 @@ def handler(event, context):
         return _error(403, "forbidden")
     except commands.IdempotencyConflict:
         return _error(409, "idempotency key conflicts with an existing command")
+    except commands.ConfirmationRejected:
+        return _error(409, "confirmation rejected")
     except (ValueError, CatalogContractError):
         return _error(400, "invalid request")
     except ClientError:

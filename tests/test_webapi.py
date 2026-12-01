@@ -72,6 +72,45 @@ def test_command_submission_is_owner_scoped_idempotent_and_awaits_confirmation(a
                                  command=first_body["command_id"]), context=None)["statusCode"] == 404
 
 
+def test_confirmation_is_actor_bound_single_use_and_rechecks_current_write_access(api):
+    handler, table = api
+    request = json.dumps({"request": {"kind": "RESTOCK", "lines": [
+        {"sku": "SKU-MILK-001", "quantity": 1}, {"sku": "SKU-BREAD-001", "quantity": "2"}]}})
+    created = body(handler.handler(event("POST /v1/shops/{shop_id}/commands", shop="casa-01", body=request,
+                                         headers={"idempotency-key": str(uuid4())}), context=None))
+    command_id, proposal_hash = created["command_id"], created["proposal_hash"]
+    assert created["proposal"] == {"kind": "RESTOCK", "lines": [
+        {"sku": "SKU-BREAD-001", "quantity": "2"}, {"sku": "SKU-MILK-001", "quantity": "1"}]}
+
+    confirm = event("POST /v1/shops/{shop_id}/commands/{command_id}/confirm", shop="casa-01", command=command_id,
+                    body=json.dumps({"proposal_hash": proposal_hash}))
+    assert handler.handler(confirm, context=None)["statusCode"] == 202
+    assert handler.handler(confirm, context=None)["statusCode"] == 202
+    stored = table.get_item(Key=keys.command("casa-01", command_id))["Item"]
+    assert stored["status"] == "CONFIRMED" and stored["confirmed_proposal_hash"] == proposal_hash
+
+    assert handler.handler(event("POST /v1/shops/{shop_id}/commands/{command_id}/confirm", sub="user-02", shop="casa-01",
+                                 command=command_id, body=json.dumps({"proposal_hash": proposal_hash})), context=None)["statusCode"] == 409
+    table.update_item(Key=keys.membership("user-01", "casa-01"), UpdateExpression="SET #state=:inactive",
+                      ExpressionAttributeNames={"#state": "state"}, ExpressionAttributeValues={":inactive": "INACTIVE"})
+    assert handler.handler(confirm, context=None)["statusCode"] == 403
+
+
+def test_confirmation_rejects_tampered_and_expired_proposals(api):
+    handler, table = api
+    request = json.dumps({"request": {"kind": "SALE", "lines": [{"sku": "SKU-MILK-001", "quantity": 1}]}})
+    created = body(handler.handler(event("POST /v1/shops/{shop_id}/commands", shop="casa-01", body=request,
+                                         headers={"idempotency-key": str(uuid4())}), context=None))
+    command_id = created["command_id"]
+    route = "POST /v1/shops/{shop_id}/commands/{command_id}/confirm"
+    assert handler.handler(event(route, shop="casa-01", command=command_id,
+                                 body=json.dumps({"proposal_hash": "0" * 64})), context=None)["statusCode"] == 409
+    table.update_item(Key=keys.command("casa-01", command_id), UpdateExpression="SET confirmation_expires_at=:expired",
+                      ExpressionAttributeValues={":expired": "2000-01-01T00:00:00Z"})
+    assert handler.handler(event(route, shop="casa-01", command=command_id,
+                                 body=json.dumps({"proposal_hash": created["proposal_hash"]})), context=None)["statusCode"] == 409
+
+
 def test_api_rejects_unverified_or_malformed_requests(api):
     handler, _table = api
     bad_token = event("GET /v1/shops")

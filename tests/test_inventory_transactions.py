@@ -6,7 +6,7 @@ import pytest
 
 from shared import keys
 from tools.handler import (
-    IdempotencyConflictError,
+    ConfirmationRequiredError,
     InsufficientStockError,
     InventoryTransactionError,
     StaleLeaseError,
@@ -14,6 +14,7 @@ from tools.handler import (
     apply_inventory_movement,
     normalize_movement_lines,
 )
+from shared.mutations import proposal, proposal_hash
 
 
 @pytest.fixture
@@ -40,6 +41,20 @@ def movement(command_id, kind, lines):
             "occurred_at": "2026-11-29T10:00:00Z"}
 
 
+def confirmed_movement(table, command_id, kind, lines, *, lease_epoch=1):
+    preview = proposal(kind, lines)
+    expires_at = "2030-01-01T00:00:00Z"
+    digest = proposal_hash(shop_id="casa-01", actor_sub="user-01", command_id=command_id, proposal=preview,
+                           expires_at=expires_at)
+    table.put_item(Item={**keys.command("casa-01", command_id), "command_id": command_id, "shop_id": "casa-01",
+                         "actor_sub": "user-01", "status": "PROCESSING", "lease_epoch": lease_epoch,
+                         "lease_expires_at": "2030-01-01T00:00:00Z", "confirmation_expires_at": expires_at, "proposal": preview,
+                         "proposal_hash": digest, "confirmed_proposal_hash": digest, "result": None})
+    request = movement(command_id, kind, lines)
+    request.update(lease_epoch=lease_epoch, lease_checked_at="2026-11-29T10:01:00Z")
+    return request
+
+
 def quantity(table, sku):
     item = table.get_item(Key=keys.inventory("casa-01", sku)).get("Item")
     return item and item["quantity"]
@@ -62,19 +77,20 @@ def test_multi_sku_sale_rolls_back_every_item_when_one_line_has_insufficient_sto
     command_id = str(uuid4())
 
     with pytest.raises(InsufficientStockError):
-        apply_inventory_movement(movement(command_id, "SALE", [{"sku": first, "quantity": 2},
-                                                                 {"sku": second, "quantity": 2}]))
+        apply_inventory_movement(confirmed_movement(transaction_shop, command_id, "SALE", [{"sku": first, "quantity": 2},
+                                                                                              {"sku": second, "quantity": 2}]))
 
     assert (quantity(transaction_shop, first), quantity(transaction_shop, second)) == (Decimal("5"), Decimal("1"))
-    assert transaction_shop.get_item(Key=keys.command("casa-01", command_id)).get("Item") is None
+    assert transaction_shop.get_item(Key=keys.command("casa-01", command_id))["Item"]["status"] == "PROCESSING"
     assert transaction_shop.get_item(Key=keys.daily_shop_aggregate("casa-01", "2026-11-29")).get("Item") is None
 
 
 def test_same_command_and_normalized_payload_is_a_durable_idempotent_retry(transaction_shop):
     sku, command_id = "SKU-MILK-001", str(uuid4())
     seed_catalog(transaction_shop, sku)
-    first = apply_inventory_movement(movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 2}]))
-    retry = apply_inventory_movement(movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 2}]))
+    request = confirmed_movement(transaction_shop, command_id, "RESTOCK", [{"sku": sku, "quantity": 2}])
+    first = apply_inventory_movement(request)
+    retry = apply_inventory_movement(request)
 
     assert first["idempotent"] is False and retry["idempotent"] is True
     assert quantity(transaction_shop, sku) == Decimal("2")
@@ -89,10 +105,11 @@ def test_same_command_and_normalized_payload_is_a_durable_idempotent_retry(trans
 def test_same_command_with_a_conflicting_payload_is_rejected(transaction_shop):
     sku, command_id = "SKU-MILK-001", str(uuid4())
     seed_catalog(transaction_shop, sku)
-    apply_inventory_movement(movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 2}]))
+    apply_inventory_movement(confirmed_movement(transaction_shop, command_id, "RESTOCK", [{"sku": sku, "quantity": 2}]))
 
-    with pytest.raises(IdempotencyConflictError):
-        apply_inventory_movement(movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 3}]))
+    with pytest.raises(ConfirmationRequiredError):
+        apply_inventory_movement({**movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 3}]),
+                                  "lease_epoch": 1, "lease_checked_at": "2026-11-29T10:01:00Z"})
     assert quantity(transaction_shop, sku) == Decimal("2")
 
 
@@ -100,8 +117,9 @@ def test_sale_duplicate_skus_are_combined_but_count_adjustments_reject_duplicate
     sku = "SKU-MILK-001"
     seed_catalog(transaction_shop, sku)
     seed_inventory(transaction_shop, sku, 5)
-    result = apply_inventory_movement(movement(str(uuid4()), "SALE", [{"sku": sku, "quantity": 1},
-                                                                         {"sku": sku, "quantity": 2}]))
+    command_id = str(uuid4())
+    result = apply_inventory_movement(confirmed_movement(transaction_shop, command_id, "SALE", [{"sku": sku, "quantity": 1},
+                                                                                                    {"sku": sku, "quantity": 2}]))
 
     assert result["lines"] == [{"sku": sku, "quantity": Decimal("3"), "delta": Decimal("-3")}]
     assert quantity(transaction_shop, sku) == Decimal("2")
@@ -119,14 +137,25 @@ def test_stale_fencing_epoch_cannot_commit_inventory_or_terminal_result(transact
     sku, command_id = "SKU-MILK-001", str(uuid4())
     seed_catalog(transaction_shop, sku)
     seed_inventory(transaction_shop, sku, 5)
-    transaction_shop.put_item(Item={**keys.command("casa-01", command_id), "command_id": command_id,
-                                     "status": "PROCESSING", "lease_epoch": 2,
-                                     "lease_expires_at": "2026-11-29T10:05:00Z", "actor_sub": "user-01", "result": None})
-    request = movement(command_id, "SALE", [{"sku": sku, "quantity": 1}])
-    request.update(lease_epoch=1, lease_checked_at="2026-11-29T10:01:00Z")
+    request = confirmed_movement(transaction_shop, command_id, "SALE", [{"sku": sku, "quantity": 1}], lease_epoch=2)
+    request.update(lease_epoch=1)
 
     with pytest.raises(StaleLeaseError):
         apply_inventory_movement(request)
     assert quantity(transaction_shop, sku) == Decimal("5")
     command = transaction_shop.get_item(Key=keys.command("casa-01", command_id))["Item"]
     assert command["status"] == "PROCESSING" and command["lease_epoch"] == 2 and command["result"] is None
+
+
+def test_unconfirmed_or_tampered_proposals_cannot_commit(transaction_shop):
+    sku, command_id = "SKU-MILK-001", str(uuid4())
+    seed_catalog(transaction_shop, sku)
+    request = movement(command_id, "RESTOCK", [{"sku": sku, "quantity": 1}])
+    request.update(lease_epoch=1, lease_checked_at="2026-11-29T10:01:00Z")
+    with pytest.raises(StaleLeaseError):
+        apply_inventory_movement(request)
+
+    request = confirmed_movement(transaction_shop, command_id, "RESTOCK", [{"sku": sku, "quantity": 1}])
+    request["lines"] = [{"sku": sku, "quantity": 2}]
+    with pytest.raises(ConfirmationRequiredError):
+        apply_inventory_movement(request)

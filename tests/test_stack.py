@@ -186,6 +186,7 @@ def test_web_api_routes_use_the_jwt_authorizer_and_minimum_scopes(tpl):
         "GET /v1/shops/{shop_id}/inventory": "novamind-retail-api/inventory.read",
         "GET /v1/shops/{shop_id}/sales-summary": "novamind-retail-api/inventory.read",
         "POST /v1/shops/{shop_id}/commands": "novamind-retail-api/inventory.write",
+        "POST /v1/shops/{shop_id}/commands/{command_id}/confirm": "novamind-retail-api/inventory.write",
         "GET /v1/shops/{shop_id}/commands/{command_id}": "novamind-retail-api/inventory.read",
     }
     for route, scope in expected.items():

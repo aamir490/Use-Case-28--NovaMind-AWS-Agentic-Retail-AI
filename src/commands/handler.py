@@ -13,12 +13,15 @@ from botocore.exceptions import ClientError
 
 from shared import keys
 from shared.auth import AuthorizationDenied, authorize_shop
+from shared.mutations import proposal as normalized_proposal
+from shared.mutations import proposal_hash
 
 _table = None
 _sqs = None
 COMMAND_STATE_INDEX = "CommandStateIndex"
 MAX_RECONCILE_ATTEMPTS = 5
 LEASE_SECONDS = 120
+CONFIRMATION_SECONDS = 15 * 60
 
 
 def table():
@@ -36,6 +39,10 @@ def sqs():
 
 
 class IdempotencyConflict(ValueError):
+    pass
+
+
+class ConfirmationRejected(ValueError):
     pass
 
 
@@ -90,13 +97,20 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
     membership = authorize_shop(table(), actor_sub, shop_id, _request_permission(normalized))
     key = keys.command(shop_id, command_id)
     idempotency = keys.idempotency(shop_id, idempotency_key, actor_sub)
-    _, now = _timestamp()
+    moment, now = _timestamp()
     status = "AWAITING_CONFIRMATION" if await_confirmation else "ACCEPTED"
     publish_state = "NOT_REQUESTED" if await_confirmation else "PENDING"
     item = {**key, "command_id": command_id, "shop_id": shop_id, "actor_sub": actor_sub, "role": membership.role,
             "request": normalized, "request_hash": request_hash, "status": status,
             "publish_state": publish_state, "publish_attempts": 0, "lease_epoch": 0,
             "created_at": now, "updated_at": now, "result": None}
+    if await_confirmation:
+        preview = normalized_proposal(normalized.get("kind"), normalized.get("lines"))
+        expires_at = (moment + timedelta(seconds=CONFIRMATION_SECONDS)).isoformat().replace("+00:00", "Z")
+        item.update({"proposal": preview,
+                     "proposal_hash": proposal_hash(shop_id=shop_id, actor_sub=actor_sub, command_id=command_id,
+                                                    proposal=preview, expires_at=expires_at),
+                     "confirmation_expires_at": expires_at})
     if not await_confirmation:
         item.update({"GSI1PK": "RECON#PUBLISH", "GSI1SK": f"{now}#{command_id}", "next_attempt_at": now})
     idem_item = {**idempotency, "command_id": command_id, "request_hash": request_hash}
@@ -123,6 +137,49 @@ def create_command(*, shop_id: str, actor_sub: str, role: str, idempotency_key: 
         raise
 
 
+def confirm_command(shop_id: str, command_id: str, actor_sub: str, supplied_proposal_hash: str,
+                    *, now: str | None = None) -> dict:
+    """Consume one immutable, actor-bound proposal and make it publishable."""
+    if not isinstance(supplied_proposal_hash, str) or not re.fullmatch(r"[0-9a-f]{64}", supplied_proposal_hash):
+        raise ConfirmationRejected("invalid proposal hash")
+    membership = authorize_shop(table(), actor_sub, shop_id, "inventory.write")
+    _, now_text = _timestamp(now)
+    key = keys.command(shop_id, command_id)
+    existing = table().get_item(Key=key).get("Item")
+    if not existing or existing.get("actor_sub") != actor_sub or existing.get("proposal_hash") != supplied_proposal_hash:
+        raise ConfirmationRejected("confirmation does not match command")
+    if existing.get("status") == "CONFIRMED":
+        if existing.get("confirmed_proposal_hash") == supplied_proposal_hash:
+            return existing
+        raise ConfirmationRejected("confirmation does not match command")
+    if existing.get("status") != "AWAITING_CONFIRMATION" or existing.get("confirmation_expires_at", "") < now_text:
+        raise ConfirmationRejected("confirmation is no longer valid")
+    try:
+        table().meta.client.transact_write_items(TransactItems=[
+            {"ConditionCheck": {"TableName": table().name, "Key": keys.membership(actor_sub, shop_id),
+                                "ConditionExpression": "#state=:active AND #role IN (:owner,:editor)",
+                                "ExpressionAttributeNames": {"#state": "state", "#role": "role"},
+                                "ExpressionAttributeValues": {":active": "ACTIVE", ":owner": "owner", ":editor": "editor"}}},
+            {"Update": {"TableName": table().name, "Key": key,
+                        "UpdateExpression": ("SET #status=:confirmed, publish_state=:pending, confirmed_proposal_hash=:hash, "
+                                             "confirmed_at=:now, updated_at=:now, next_attempt_at=:now, GSI1PK=:publish, GSI1SK=:sort"),
+                        "ConditionExpression": ("#status=:awaiting AND actor_sub=:actor AND proposal_hash=:hash AND "
+                                                "confirmation_expires_at>=:now AND publish_state=:not_requested"),
+                        "ExpressionAttributeNames": {"#status": "status"},
+                        "ExpressionAttributeValues": {":confirmed": "CONFIRMED", ":awaiting": "AWAITING_CONFIRMATION",
+                                                      ":pending": "PENDING", ":not_requested": "NOT_REQUESTED",
+                                                      ":actor": actor_sub, ":hash": supplied_proposal_hash, ":now": now_text,
+                                                      ":publish": "RECON#PUBLISH", ":sort": f"{now_text}#{command_id}"}}},
+        ], ClientRequestToken=command_id)
+    except table().meta.client.exceptions.TransactionCanceledException:
+        existing = table().get_item(Key=key).get("Item")
+        if existing and existing.get("actor_sub") == actor_sub and existing.get("status") == "CONFIRMED" and \
+                existing.get("proposal_hash") == supplied_proposal_hash and existing.get("confirmed_proposal_hash") == supplied_proposal_hash:
+            return existing
+        raise ConfirmationRejected("confirmation is no longer valid") from None
+    return table().get_item(Key=key)["Item"]
+
+
 def acquire_lease(shop_id: str, command_id: str, *, now: str | None = None,
                   lease_seconds: int = LEASE_SECONDS) -> dict:
     moment, now_text = _timestamp(now)
@@ -133,9 +190,9 @@ def acquire_lease(shop_id: str, command_id: str, *, now: str | None = None,
                           "lease_expires_at=:expires, attempt_count=if_not_exists(attempt_count,:zero)+:one, "
                           "updated_at=:now, GSI1PK=:lease, GSI1SK=:lease_key"),
         ConditionExpression=("attribute_exists(pk) AND publish_state=:published AND "
-                             "(#status=:accepted OR (#status=:processing AND lease_expires_at<:now))"),
+                             "(#status IN (:accepted,:confirmed) OR (#status=:processing AND lease_expires_at<:now))"),
         ExpressionAttributeNames={"#status": "status"},
-        ExpressionAttributeValues={":processing": "PROCESSING", ":accepted": "ACCEPTED",
+        ExpressionAttributeValues={":processing": "PROCESSING", ":accepted": "ACCEPTED", ":confirmed": "CONFIRMED",
                                    ":published": "PUBLISHED", ":zero": 0, ":one": 1,
                                    ":expires": expires, ":now": now_text, ":lease": "RECON#LEASE",
                                    ":lease_key": f"{expires}#{command_id}"},
@@ -255,13 +312,13 @@ def reconcile(event, context):
 
 
 def stream_publisher(event, context):
-    """Publish only new durable commands; acknowledgement is conditional after SQS accepts."""
+    """Publish durable accepted or confirmed commands after SQS accepts."""
     failures = []
     for record in event.get("Records", []):
-        if record.get("eventName") != "INSERT":
+        if record.get("eventName") not in {"INSERT", "MODIFY"}:
             continue
         image = record.get("dynamodb", {}).get("NewImage") or {}
-        if image.get("status", {}).get("S") != "ACCEPTED":
+        if image.get("status", {}).get("S") not in {"ACCEPTED", "CONFIRMED"}:
             continue
         command_id = image["command_id"]["S"]
         shop_id = image["shop_id"]["S"]
