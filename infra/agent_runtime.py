@@ -1,7 +1,7 @@
 """Part 3 · The agent on Amazon Bedrock AgentCore Runtime (serverless, one isolated microVM per session).
 
 Direct code deploy: build/agent (from scripts/build_agent.py) is zipped to S3 by CDK and started as main.py on Python 3.13.
-The runtime role may call only the Claude Haiku EU inference profile (and the models behind it), write its logs and traces.
+The runtime role may call only the Nova 2 Lite US inference profile (and its permitted destination models), write its logs and traces.
 """
 import os
 
@@ -11,8 +11,8 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_s3_assets as s3_assets
 from constructs import Construct
 
-MODEL_ID = "eu.anthropic.claude-haiku-5-5"
-BASE_MODEL = "anthropic.claude-haiku-5-5*"
+MODEL_ID = "us.amazon.nova-2-lite-v1:0"
+BASE_MODEL = "amazon.nova-2-lite-v1:0"
 
 
 class AgentRuntime(Construct):
@@ -26,10 +26,14 @@ class AgentRuntime(Construct):
             "bedrock-agentcore.amazonaws.com",
             conditions={"StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID}}))
         region = Stack.of(self).region
+        profile_arn = f"arn:aws:bedrock:{region}:{Aws.ACCOUNT_ID}:inference-profile/{MODEL_ID}"
+        model_actions = ["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"]
+        role.add_to_policy(iam.PolicyStatement(actions=model_actions, resources=[profile_arn]))
         role.add_to_policy(iam.PolicyStatement(
-            actions=["bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"],
-            resources=[f"arn:aws:bedrock:{region}:{Aws.ACCOUNT_ID}:inference-profile/{MODEL_ID}",
-                       f"arn:aws:bedrock:*::foundation-model/{BASE_MODEL}"]))     # the EU profile routes across EU regions
+            actions=model_actions,
+            resources=[f"arn:aws:bedrock:{destination}::foundation-model/{BASE_MODEL}"
+                       for destination in ("us-east-1", "us-east-2", "us-west-2")],
+            conditions={"StringEquals": {"bedrock:InferenceProfileArn": profile_arn}}))
         role.add_to_policy(iam.PolicyStatement(
             actions=["logs:CreateLogGroup", "logs:CreateLogStream", "logs:PutLogEvents", "logs:DescribeLogStreams"],
             resources=[f"arn:aws:logs:{region}:{Aws.ACCOUNT_ID}:log-group:/aws/bedrock-agentcore/runtimes/*"]))

@@ -46,8 +46,8 @@ def test_entrypoint_returns_json_and_skips_empty_text():
     assert out["intent"] == "credit" and out["amount_mad"] == 40
 
 
-def test_model_is_the_eu_haiku_by_default():
-    assert shop_agent.MODEL_ID.startswith("eu.anthropic.claude-haiku")
+def test_model_is_nova_2_lite_by_default():
+    assert shop_agent.MODEL_ID == "us.amazon.nova-2-lite-v1:0"
 
 
 def test_tool_calls_always_get_the_real_shop_and_message():

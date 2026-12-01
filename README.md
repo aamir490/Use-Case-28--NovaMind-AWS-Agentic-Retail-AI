@@ -14,7 +14,7 @@ Confirmed stock mutations execute deterministically in DynamoDB transactions. Qu
 - Phase 06: NovaMind naming and synthetic data generator. Local validation required after this change.
 - Remaining: additional intelligent MCP tools, AgentCore Memory, frontend, deployment and live integration tests.
 - No cloud deployment has been performed for this derivative. Execution mappings and reconciliation remain disabled. Legacy WhatsApp resources are retained but have no public route or active dispatcher mapping.
-- The inherited EU Haiku model configuration is not a deployment-ready selection for us-east-1; verify and configure the approved Bedrock model before deployment.
+- The runtime uses Amazon Nova 2 Lite (`us.amazon.nova-2-lite-v1:0`) from `us-east-1`; live inference and MCP integration must be verified before release.
 
 ## Local development (Windows PowerShell)
 

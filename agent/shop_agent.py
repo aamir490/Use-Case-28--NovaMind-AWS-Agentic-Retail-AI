@@ -2,7 +2,7 @@
 
 Part 3: understand ("sold 3 bread" -> intent, items, reply). Part 4: act. The stock and sales tools live behind
 AgentCore Gateway (MCP, IAM auth); the agent records sales and deliveries and answers stock questions with real numbers.
-Strands Agents + Claude Haiku 5.5 on Amazon Bedrock (EU inference profile).
+Strands Agents + Amazon Nova 2 Lite on Amazon Bedrock (US inference profile).
 
 Safety: the model never chooses which shop or message a tool touches. A hook overwrites shop_id, message_id and at
 on every tool call with the values of the message being handled (they come from the dispatcher, not from the text).
@@ -15,9 +15,9 @@ from strands import Agent
 from strands.hooks import BeforeToolCallEvent, HookProvider, HookRegistry
 from strands.models import BedrockModel
 
-MODEL_ID = os.environ.get("MODEL_ID", "eu.anthropic.claude-haiku-5-5")
+MODEL_ID = os.environ.get("MODEL_ID", "us.amazon.nova-2-lite-v1:0")
 GATEWAY_URL = os.environ.get("GATEWAY_URL", "")
-REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "eu-central-1"))
+REGION = os.environ.get("AWS_DEFAULT_REGION", os.environ.get("AWS_REGION", "us-east-1"))
 
 SYSTEM = """You are the assistant of a small corner shop in Casablanca. The owner texts you on WhatsApp,
 in French or English, often short, mixed, with typos or abbreviations ("vendu 2 lait", "sold 3 bread", "dh" = dirhams).

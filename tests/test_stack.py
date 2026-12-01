@@ -216,7 +216,7 @@ def test_web_api_has_only_scoped_dynamodb_permissions(tpl):
             assert statement["Condition"]["ForAllValues:StringLike"]["dynamodb:LeadingKeys"] == [prefix]
 
 
-def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
+def test_agent_runs_on_agentcore_with_only_the_nova_us_profile(tpl):
     stage, t = tpl
     t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {
         "AgentRuntimeName": f"novamind_retail_{stage}",
@@ -224,9 +224,20 @@ def test_agent_runs_on_agentcore_with_only_the_haiku_eu_profile(tpl):
     statements = [s for p in t.find_resources("AWS::IAM::Policy").values()
                   for s in p["Properties"]["PolicyDocument"]["Statement"]
                   if "bedrock:InvokeModel" in (s["Action"] if isinstance(s["Action"], list) else [s["Action"]])]
-    assert len(statements) == 1                                       # only the agent may call a model
-    text = str(statements[0]["Resource"])
-    assert "inference-profile/eu.anthropic.claude-haiku-5-5" in text and "foundation-model/anthropic.claude-haiku-5-5" in text
+    assert len(statements) == 2  # profile and destination models, not arbitrary model access
+    profile = next(s for s in statements if "inference-profile/" in str(s["Resource"]))
+    models = next(s for s in statements if "foundation-model/" in str(s["Resource"]))
+    assert "inference-profile/us.amazon.nova-2-lite-v1:0" in str(profile["Resource"])
+    assert set(models["Resource"]) == {
+        f"arn:aws:bedrock:{region}::foundation-model/amazon.nova-2-lite-v1:0"
+        for region in ("us-east-1", "us-east-2", "us-west-2")
+    }
+    assert models["Condition"]["StringEquals"]["bedrock:InferenceProfileArn"] == profile["Resource"]
+    assert "Condition" not in profile
+    for statement in statements:
+        assert set(statement["Action"]) == {"bedrock:InvokeModel", "bedrock:InvokeModelWithResponseStream"}
+    t.has_resource_properties("AWS::BedrockAgentCore::Runtime", {
+        "EnvironmentVariables": {"MODEL_ID": "us.amazon.nova-2-lite-v1:0"}})
 
 
 def test_dispatcher_may_call_only_its_agent(tpl):
