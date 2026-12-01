@@ -4,6 +4,7 @@ Inbound: AWS_IAM (SigV4). Only principals allowed bedrock-agentcore:InvokeGatewa
 can list or call tools. Outbound: the gateway's own role may invoke the tools Lambda, nothing else.
 shop_id / message_id / at are in every schema but are overwritten by the agent's code before each call.
 """
+from aws_cdk import Aws, Stack
 from aws_cdk import aws_bedrockagentcore as agentcore
 from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
@@ -65,12 +66,20 @@ RETAIL_TOOLS = [
 class ShopToolsGateway(Construct):
     def __init__(self, scope: Construct, cid: str, *, stage: str, tools_fn: lambda_.IFunction) -> None:
         super().__init__(scope, cid)
-        role = iam.Role(self, "Role", assumed_by=iam.ServicePrincipal("bedrock-agentcore.amazonaws.com"))
+        region = Stack.of(self).region
+        role = iam.Role(self, "Role", assumed_by=iam.ServicePrincipal(
+            "bedrock-agentcore.amazonaws.com", conditions={
+                "StringEquals": {"aws:SourceAccount": Aws.ACCOUNT_ID},
+                "ArnLike": {"aws:SourceArn": (
+                    f"arn:{Aws.PARTITION}:bedrock-agentcore:{region}:{Aws.ACCOUNT_ID}:"
+                    f"gateway/novamind-retail-{stage}-gateway-*")},
+            }))
         tools_fn.grant_invoke(role)
         self.gateway = agentcore.CfnGateway(
             self, "Gateway", name=f"novamind-retail-{stage}-gateway", role_arn=role.role_arn,
             authorizer_type="AWS_IAM", protocol_type="MCP",
             description="NovaMind retail: authorized read-only inventory and sales over MCP")
+        self.gateway.node.add_dependency(role)
         target = agentcore.CfnGatewayTarget(
             self, "ShopTools", gateway_identifier=self.gateway.attr_gateway_identifier, name="shop-tools",
             description="Stock and sales of one shop",

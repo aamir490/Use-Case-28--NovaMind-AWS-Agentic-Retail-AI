@@ -40,7 +40,10 @@ class AgentRuntime(Construct):
         role.add_to_policy(iam.PolicyStatement(
             actions=["logs:DescribeLogGroups", "xray:PutTraceSegments", "xray:PutTelemetryRecords",
                      "cloudwatch:PutMetricData"], resources=["*"]))  # these APIs have no resource-level scoping
-        code.grant_read(role)
+        # Only this immutable CDK asset; never other projects' bootstrap objects.
+        role.add_to_policy(iam.PolicyStatement(
+            actions=["s3:GetObject"],
+            resources=[f"arn:{Aws.PARTITION}:s3:::{code.s3_bucket_name}/{code.s3_object_key}"]))
 
         self.runtime = agentcore.CfnRuntime(
             self, "Runtime",

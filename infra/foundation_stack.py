@@ -1,8 +1,4 @@
-"""Part 2 · The foundation: everything the AI will stand on, as code.
-
-WhatsApp -> API Gateway (HTTP API) -> Ingest Lambda -> SQS FIFO (+ DLQ) -> Dispatcher Lambda -> DynamoDB
-Secrets in Secrets Manager. Least-privilege IAM. Part 3: the dispatcher asks the agent on AgentCore Runtime and replies.
-"""
+"""NovaMind retail foundation: authenticated API, durable commands, read-only MCP and private web hosting."""
 from aws_cdk import CfnOutput, CfnResource, Duration, RemovalPolicy, Stack
 from aws_cdk import aws_apigatewayv2 as apigw
 from aws_cdk import aws_apigatewayv2_authorizers as apigw_authorizers
@@ -16,7 +12,6 @@ from aws_cdk import aws_iam as iam
 from aws_cdk import aws_lambda as lambda_
 from aws_cdk import aws_lambda_event_sources as sources
 from aws_cdk import aws_logs as logs
-from aws_cdk import aws_secretsmanager as secrets
 from aws_cdk import aws_sqs as sqs
 from constructs import Construct
 
@@ -50,14 +45,6 @@ class FoundationStack(Stack):
             removal_policy=RemovalPolicy.RETAIN if prod else RemovalPolicy.DESTROY,
         )
 
-        dlq = sqs.Queue(self, "InboxDLQ", queue_name=f"{prefix}-legacy-dlq.fifo", fifo=True, retention_period=Duration.days(14),
-                        encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True)
-        inbox = sqs.Queue(
-            self, "Inbox", queue_name=f"{prefix}-legacy-inbox.fifo", fifo=True, content_based_deduplication=False,
-            visibility_timeout=Duration.seconds(360),          # 6x the dispatcher timeout
-            encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
-            dead_letter_queue=sqs.DeadLetterQueue(queue=dlq, max_receive_count=3),
-        )
         command_dlq = sqs.Queue(
             self, "CommandDLQ", queue_name=f"{prefix}-command-dlq.fifo", fifo=True, retention_period=Duration.days(14),
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
@@ -67,14 +54,6 @@ class FoundationStack(Stack):
             visibility_timeout=Duration.seconds(360),
             encryption=sqs.QueueEncryption.SQS_MANAGED, enforce_ssl=True,
             dead_letter_queue=sqs.DeadLetterQueue(queue=command_dlq, max_receive_count=3),
-        )
-
-        whatsapp = secrets.Secret(
-            self, "WhatsAppSecret", secret_name=f"{prefix}-legacy-whatsapp",
-            description="WhatsApp Cloud API: app_secret, verify_token (and later access_token)",
-            generate_secret_string=secrets.SecretStringGenerator(
-                secret_string_template='{"app_secret": "set-me"}', generate_string_key="verify_token",
-                exclude_punctuation=True, password_length=40),
         )
 
         common = dict(
@@ -136,11 +115,6 @@ class FoundationStack(Stack):
         hosted_ui = user_pool.add_domain("HostedUi", cognito_domain=cognito.CognitoDomainOptions(
             domain_prefix=f"novamind-retail-{stage}"))
 
-        ingest = lambda_.Function(
-            self, "Ingest", function_name=f"{prefix}-ingest", handler="ingest.handler.handler", timeout=Duration.seconds(10), log_group=log_group("Ingest"),
-            environment={"TABLE_NAME": table.table_name, "QUEUE_URL": inbox.queue_url, "SECRET_ID": whatsapp.secret_arn},
-            **common,
-        )
         tools = lambda_.Function(                                             # Part 4: stock and sales tools
             self, "Tools", function_name=f"{prefix}-tools", handler="tools.handler.retail_handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
@@ -184,16 +158,12 @@ class FoundationStack(Stack):
         # One durable retail command per invocation; disabled until release validation.
         dispatcher.add_event_source(sources.SqsEventSource(command_queue, batch_size=1, report_batch_item_failures=True, enabled=False))
 
-        # least privilege: ingest reads routing + writes dedup markers, sends to the queue, reads the secret
+        # least privilege: retail functions use scoped partition keys
         def rows(actions, prefixes, *, transaction=False):
             conditions = {"ForAllValues:StringLike": {"dynamodb:LeadingKeys": [p + "*" for p in prefixes]}}
             if transaction:
                 conditions["ForAnyValue:StringEquals"] = {"dynamodb:EnclosingOperation": ["TransactWriteItems"]}
             return iam.PolicyStatement(actions=actions, resources=[table.table_arn], conditions=conditions)
-        ingest.add_to_role_policy(rows(["dynamodb:GetItem"], ["PHONE#"]))      # routing lookup only
-        ingest.add_to_role_policy(rows(["dynamodb:PutItem"], ["DEDUP#"]))      # dedup markers only
-        inbox.grant_send_messages(ingest)
-        whatsapp.grant_read(ingest)
         dispatcher.add_to_role_policy(rows(["dynamodb:GetItem", "dynamodb:UpdateItem"], ["SHOP#"]))
         dispatcher.add_to_role_policy(rows(["dynamodb:PutItem"], ["SHOP#"], transaction=True))
         dispatcher.add_to_role_policy(rows(["dynamodb:GetItem"], ["USER#"]))
@@ -243,7 +213,11 @@ class FoundationStack(Stack):
                 allow_credentials=False, max_age=Duration.minutes(5),
             ),
         )
-        # Legacy WhatsApp resources are retained temporarily but no public route is exposed.
+        # Conservative demo-stage throttles; these are best-effort, not cost limits.
+        stage_resource = api.default_stage.node.default_child
+        stage_resource.add_property_override("DefaultRouteSettings.ThrottlingRateLimit", 10)
+        stage_resource.add_property_override("DefaultRouteSettings.ThrottlingBurstLimit", 20)
+        # Legacy WhatsApp is not deployed.
         jwt_authorizer = apigw_authorizers.HttpJwtAuthorizer(
             "SpaJwtAuthorizer",
             jwt_issuer=f"https://cognito-idp.{self.region}.amazonaws.com/{user_pool.user_pool_id}",
@@ -306,8 +280,6 @@ class FoundationStack(Stack):
         CfnOutput(self, "CognitoUrl", value=hosted_ui.base_url())
         CfnOutput(self, "ApiUrl", value=api.api_endpoint)
         CfnOutput(self, "TableName", value=table.table_name)
-        CfnOutput(self, "SecretArn", value=whatsapp.secret_arn)
-        CfnOutput(self, "DLQUrl", value=dlq.queue_url)
         CfnOutput(self, "CommandQueueUrl", value=command_queue.queue_url)
         CfnOutput(self, "CommandDLQUrl", value=command_dlq.queue_url)
         CfnOutput(self, "AgentRuntimeArn", value=agent.arn)

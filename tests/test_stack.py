@@ -18,7 +18,7 @@ def tpl(request, tmp_path_factory):
 
 def test_queue_is_fifo_with_dead_letter_queue(tpl):
     _, t = tpl
-    t.resource_count_is("AWS::SQS::Queue", 4)
+    t.resource_count_is("AWS::SQS::Queue", 2)
     t.has_resource_properties("AWS::SQS::Queue", {"FifoQueue": True, "RedrivePolicy": {"maxReceiveCount": 3, "deadLetterTargetArn": Match.any_value()}})
 
 
@@ -343,7 +343,7 @@ def test_novamind_resource_names_and_log_retention(tpl):
     t.has_resource_properties("AWS::BedrockAgentCore::Gateway", {"Name": prefix + "-gateway"})
     groups = t.find_resources("AWS::Logs::LogGroup")
     named = [r["Properties"] for r in groups.values() if str(r["Properties"].get("LogGroupName", "")).startswith("/aws/lambda/" + prefix)]
-    assert len(named) == 7
+    assert len(named) == 6
     assert all(r["RetentionInDays"] == 7 for r in named)
 
 
@@ -379,3 +379,29 @@ def test_memory_opt_in_is_scoped_and_has_short_retention(tmp_path):
     assert not any("bedrock-agentcore:ListEvents" in str(s["Action"]) for s in _role_statements(t, "tools.handler.retail_handler"))
     prod = Template.from_stack(FoundationStack(__import__("aws_cdk").App(), "MemoryProd", stage="prod", agent_code=str(tmp_path)))
     prod.resource_count_is("AWS::BedrockAgentCore::Memory", 0)
+
+
+
+def test_release_hardening(tpl):
+    stage, t = tpl
+    t.resource_count_is("AWS::SecretsManager::Secret", 0)
+    t.resource_count_is("AWS::Lambda::Function", 6)
+    assert not any("ingest" in r["Properties"]["Handler"]
+                   for r in t.find_resources("AWS::Lambda::Function").values())
+    t.has_resource_properties("AWS::ApiGatewayV2::Stage", {
+        "DefaultRouteSettings": {"ThrottlingRateLimit": 10, "ThrottlingBurstLimit": 20}})
+    roles = t.find_resources("AWS::IAM::Role")
+    g = next(iter(t.find_resources("AWS::BedrockAgentCore::Gateway").values()))["Properties"]
+    trust = roles[g["RoleArn"]["Fn::GetAtt"][0]]["Properties"]["AssumeRolePolicyDocument"]["Statement"][0]
+    assert "aws:SourceAccount" in trust["Condition"]["StringEquals"]
+    assert f"gateway/novamind-retail-{stage}-gateway-*" in str(trust["Condition"]["ArnLike"]["aws:SourceArn"])
+    runtime = next(iter(t.find_resources("AWS::BedrockAgentCore::Runtime").values()))["Properties"]
+    role_id = runtime["RoleArn"]["Fn::GetAtt"][0]
+    statements = [s for p in t.find_resources("AWS::IAM::Policy").values()
+                  if {"Ref": role_id} in p["Properties"]["Roles"]
+                  for s in p["Properties"]["PolicyDocument"]["Statement"]]
+    s3 = [s for s in statements if "s3:" in str(s["Action"])]
+    assert len(s3) == 1 and s3[0]["Action"] == "s3:GetObject"
+    assert "*" not in str(s3[0]["Resource"])
+    key = runtime["AgentRuntimeArtifact"]["CodeConfiguration"]["Code"]["S3"]["Prefix"]
+    assert isinstance(key, str) and key in str(s3[0]["Resource"])
