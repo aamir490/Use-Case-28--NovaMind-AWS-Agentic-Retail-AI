@@ -42,5 +42,25 @@ def alias(shop_id: str, normalized_alias: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"ALIAS#{normalized_alias}"}
 
 
+def inventory(shop_id: str, sku_id: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"INV#{sku_id}"}
+
+
+def command(shop_id: str, command_id: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"CMD#{command_id}"}
+
+
+def movement(shop_id: str, occurred_at: str, command_id: str, sku_id: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"MOV#{occurred_at}#{command_id}#{sku_id}"}
+
+
+def daily_sku_aggregate(shop_id: str, day: str, sku_id: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"AGG#DAY#{day}#SKU#{sku_id}"}
+
+
+def daily_shop_aggregate(shop_id: str, day: str) -> dict:
+    return {"pk": f"SHOP#{shop_id}", "sk": f"AGG#DAY#{day}"}
+
+
 def event(shop_id: str, day: str, wamid: str, kind: str, product: str) -> dict:
     return {"pk": f"SHOP#{shop_id}", "sk": f"EVT#{day}#{wamid}#{kind}#{product}"}

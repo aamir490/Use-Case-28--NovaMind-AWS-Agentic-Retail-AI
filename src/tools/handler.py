@@ -5,21 +5,42 @@ The Gateway calls this function with the tool arguments as the event and the too
 the values of the WhatsApp message being handled, so a message can only ever touch its own shop.
 Every write is exactly once per (message, kind, product): a retried message never counts twice.
 """
+import hashlib
+import json
 import logging
 import os
 import re
+import uuid
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import boto3
 from boto3.dynamodb.conditions import Key
 
 from shared import keys
+from shared.catalog import CatalogContractError, validate_paise, validate_quantity, validate_shop_id, validate_sku
 
 log = logging.getLogger()
 log.setLevel(logging.INFO)
-SHOP_TZ = timezone(timedelta(hours=1))           # Casablanca (UTC+1 outside Ramadan)
+DEFAULT_SHOP_TIMEZONE = "Asia/Kolkata"
+LEGACY_SHOP_TZ = timezone(timedelta(hours=1))    # Casablanca (UTC+1 outside Ramadan)
+MAX_MOVEMENT_LINES = 25
+MAX_TRANSACTION_ACTIONS = 100
+MAX_TRANSACTION_BYTES = 4 * 1024 * 1024
 _table = None
+
+
+class InventoryTransactionError(ValueError):
+    pass
+
+
+class InsufficientStockError(InventoryTransactionError):
+    pass
+
+
+class IdempotencyConflictError(InventoryTransactionError):
+    pass
 
 
 def table():
@@ -40,14 +61,238 @@ def number(x) -> Decimal:
     return q
 
 
-def shop_day(at: str) -> str:
+def query_all(**kwargs) -> list[dict]:
+    """Read every DynamoDB result page; dashboard and tool reads must not truncate."""
+    items: list[dict] = []
+    while True:
+        page = table().query(**kwargs)
+        items.extend(page.get("Items", []))
+        last_key = page.get("LastEvaluatedKey")
+        if not last_key:
+            return items
+        kwargs = {**kwargs, "ExclusiveStartKey": last_key}
+
+
+def shop_timezone(shop: str):
+    """Resolve explicit IANA metadata, retaining the legacy fixed-offset fallback."""
+    metadata = table().get_item(Key=keys.shop(shop)).get("Item")
+    if not metadata:
+        raise ValueError("unknown shop")
+    timezone_name = metadata.get("timezone")
+    if timezone_name is None:
+        if metadata.get("currency") != "INR":
+            return LEGACY_SHOP_TZ
+        timezone_name = DEFAULT_SHOP_TIMEZONE
+    if not isinstance(timezone_name, str):
+        raise ValueError("invalid shop timezone")
+    try:
+        return ZoneInfo(timezone_name)
+    except (ValueError, ZoneInfoNotFoundError):
+        raise ValueError("invalid shop timezone") from None
+
+
+def shop_day(shop: str, at: str) -> str:
     t = datetime.fromisoformat(at.replace("Z", "+00:00")) if at else datetime.now(timezone.utc)
-    return t.astimezone(SHOP_TZ).strftime("%Y-%m-%d")
+    return t.astimezone(shop_timezone(shop)).strftime("%Y-%m-%d")
+
+
+def _command_id(value: object) -> str:
+    if not isinstance(value, str) or len(value) != 36:
+        raise InventoryTransactionError("command_id must be a 36-character UUID")
+    try:
+        parsed = uuid.UUID(value)
+    except (ValueError, AttributeError):
+        raise InventoryTransactionError("command_id must be a 36-character UUID") from None
+    if str(parsed) != value:
+        raise InventoryTransactionError("command_id must be a canonical UUID")
+    return value
+
+
+def _paise_from_ddb(value: object) -> int:
+    """Convert DynamoDB's integral Decimal representation without rounding."""
+    if isinstance(value, Decimal):
+        if not value.is_finite() or value != value.to_integral_value():
+            raise CatalogContractError("amount must be an integral number of paise")
+        value = int(value)
+    return validate_paise(value)
+
+
+def _occurred_at(value: object) -> str:
+    if not isinstance(value, str) or not value:
+        raise InventoryTransactionError("occurred_at is required")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        raise InventoryTransactionError("invalid occurred_at") from None
+    if parsed.tzinfo is None:
+        raise InventoryTransactionError("occurred_at must include a timezone")
+    return parsed.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def normalize_movement_lines(kind: object, lines: object) -> tuple[str, tuple[dict, ...]]:
+    """Canonicalize write lines before confirmation/hash comparison or a transaction."""
+    if not isinstance(kind, str) or kind not in {"SALE", "RESTOCK", "COUNT_ADJUSTMENT"}:
+        raise InventoryTransactionError("invalid inventory movement kind")
+    if not isinstance(lines, list) or not lines or len(lines) > MAX_MOVEMENT_LINES:
+        raise InventoryTransactionError(f"lines must contain 1 to {MAX_MOVEMENT_LINES} entries")
+    normalized: dict[str, Decimal] = {}
+    for line in lines:
+        if not isinstance(line, dict):
+            raise InventoryTransactionError("each movement line must be an object")
+        try:
+            sku = validate_sku(line["sku"])
+            quantity = validate_quantity(line["quantity"], allow_zero=kind == "COUNT_ADJUSTMENT")
+        except (CatalogContractError, KeyError) as error:
+            raise InventoryTransactionError(str(error)) from None
+        if sku in normalized and kind == "COUNT_ADJUSTMENT":
+            raise InventoryTransactionError("COUNT_ADJUSTMENT cannot contain duplicate SKUs")
+        normalized[sku] = normalized.get(sku, Decimal(0)) + quantity
+    if len(normalized) > MAX_MOVEMENT_LINES:
+        raise InventoryTransactionError(f"normalized lines exceed {MAX_MOVEMENT_LINES}")
+    return kind, tuple({"sku": sku, "quantity": normalized[sku]} for sku in sorted(normalized))
+
+
+def _request_hash(shop: str, kind: str, lines: tuple[dict, ...]) -> str:
+    canonical = {"shop_id": shop, "kind": kind,
+                 "lines": [{"sku": line["sku"], "quantity": format(line["quantity"], "f")} for line in lines]}
+    return hashlib.sha256(json.dumps(canonical, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def _catalog_for_lines(shop: str, lines: tuple[dict, ...]) -> dict[str, dict]:
+    catalog: dict[str, dict] = {}
+    for line in lines:
+        item = table().get_item(Key=keys.sku(shop, line["sku"])).get("Item")
+        if not item or item.get("sku") != line["sku"] or item.get("currency") != "INR":
+            raise InventoryTransactionError(f"unknown SKU {line['sku']}")
+        try:
+            catalog[line["sku"]] = {"unit_price_paise": _paise_from_ddb(item["unit_price_paise"]),
+                                    "unit_cost_paise": _paise_from_ddb(item["unit_cost_paise"])}
+        except (CatalogContractError, KeyError) as error:
+            raise InventoryTransactionError(f"invalid catalog record for {line['sku']}") from error
+    return catalog
+
+
+def _integer_paise(unit_paise: int, quantity: Decimal) -> Decimal:
+    amount = Decimal(unit_paise) * quantity
+    if amount != amount.to_integral_value():
+        raise InventoryTransactionError("quantity does not produce an integer paise amount")
+    return amount
+
+
+def _aggregate_action(key: dict, kind: str, quantity: Decimal, delta: Decimal, amount: Decimal | None, at: str) -> dict:
+    values = {":one": Decimal(1), ":at": at}
+    additions = ["movement_count :one"]
+    if kind == "SALE":
+        values.update({":quantity": quantity, ":amount": amount})
+        additions.extend(["sold_quantity :quantity", "sales_paise :amount"])
+    elif kind == "RESTOCK":
+        values.update({":quantity": quantity, ":amount": amount})
+        additions.extend(["restocked_quantity :quantity", "restock_cost_paise :amount"])
+    else:
+        values[":delta"] = delta
+        additions.append("count_adjustment_delta :delta")
+    return {"Update": {"TableName": table().name, "Key": key,
+                       "UpdateExpression": f"ADD {', '.join(additions)} SET updated_at = :at",
+                       "ExpressionAttributeValues": values}}
+
+
+def _inventory_action(shop: str, sku: str, kind: str, quantity: Decimal, expected: Decimal, at: str) -> tuple[dict, Decimal]:
+    key = keys.inventory(shop, sku)
+    if kind == "SALE":
+        return ({"Update": {"TableName": table().name, "Key": key,
+                            "UpdateExpression": "ADD quantity :delta SET updated_at = :at",
+                            "ConditionExpression": "attribute_exists(quantity) AND quantity >= :required",
+                            "ExpressionAttributeValues": {":delta": -quantity, ":required": quantity, ":at": at}}}, -quantity)
+    if kind == "RESTOCK":
+        return ({"Update": {"TableName": table().name, "Key": key,
+                            "UpdateExpression": "ADD quantity :delta SET updated_at = :at",
+                            "ExpressionAttributeValues": {":delta": quantity, ":at": at}}}, quantity)
+    return ({"Update": {"TableName": table().name, "Key": key,
+                        "UpdateExpression": "SET quantity = :quantity, updated_at = :at",
+                        "ConditionExpression": "attribute_not_exists(quantity) OR quantity = :expected",
+                        "ExpressionAttributeValues": {":quantity": quantity, ":expected": expected, ":at": at}}}, quantity - expected)
+
+
+def _json_safe(value):
+    if isinstance(value, Decimal):
+        return format(value, "f")
+    if isinstance(value, dict):
+        return {key: _json_safe(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_json_safe(item) for item in value]
+    return value
+
+
+def apply_inventory_movement(args: dict) -> dict:
+    """Commit one normalized multi-SKU movement; intentionally not registered as an MCP tool yet."""
+    if not isinstance(args, dict):
+        raise InventoryTransactionError("movement must be an object")
+    try:
+        shop = validate_shop_id(args["shop_id"])
+    except (CatalogContractError, KeyError) as error:
+        raise InventoryTransactionError("invalid shop_id") from error
+    command_id = _command_id(args.get("command_id"))
+    kind, lines = normalize_movement_lines(args.get("kind"), args.get("lines"))
+    request_hash = _request_hash(shop, kind, lines)
+    command_key = keys.command(shop, command_id)
+    existing = table().get_item(Key=command_key).get("Item")
+    if existing:
+        if existing.get("request_hash") != request_hash:
+            raise IdempotencyConflictError("command_id conflicts with a different normalized payload")
+        return {**existing["result"], "idempotent": True}
+
+    at = _occurred_at(args.get("occurred_at"))
+    day = shop_day(shop, at)
+    catalog = _catalog_for_lines(shop, lines)
+    transactions: list[dict] = []
+    result_lines: list[dict] = []
+    for line in lines:
+        sku, quantity = line["sku"], line["quantity"]
+        inventory = table().get_item(Key=keys.inventory(shop, sku)).get("Item") or {}
+        expected = inventory.get("quantity", Decimal(0))
+        action, delta = _inventory_action(shop, sku, kind, quantity, expected, at)
+        amount = (_integer_paise(catalog[sku]["unit_price_paise"], quantity) if kind == "SALE" else
+                  _integer_paise(catalog[sku]["unit_cost_paise"], quantity) if kind == "RESTOCK" else None)
+        movement = {**keys.movement(shop, at, command_id, sku), "command_id": command_id, "sku": sku,
+                    "kind": kind, "quantity": quantity, "delta": delta, "occurred_at": at, "local_day": day,
+                    "currency": "INR", "amount_paise": amount}
+        transactions.extend([
+            {"Put": {"TableName": table().name, "Item": movement, "ConditionExpression": "attribute_not_exists(sk)"}},
+            action,
+            _aggregate_action(keys.daily_sku_aggregate(shop, day, sku), kind, quantity, delta, amount, at),
+        ])
+        result_lines.append({"sku": sku, "quantity": quantity, "delta": delta})
+    transactions.append(_aggregate_action(keys.daily_shop_aggregate(shop, day), kind,
+                                          sum((line["quantity"] for line in lines), Decimal(0)),
+                                          sum((line["delta"] for line in result_lines), Decimal(0)),
+                                          sum((_integer_paise(catalog[line["sku"]]["unit_price_paise" if kind == "SALE" else "unit_cost_paise"], line["quantity"])
+                                               for line in lines), Decimal(0)) if kind != "COUNT_ADJUSTMENT" else None, at))
+    result = {"command_id": command_id, "kind": kind, "day": day, "lines": result_lines}
+    transactions.append({"Put": {"TableName": table().name,
+                                   "Item": {**command_key, "command_id": command_id, "request_hash": request_hash,
+                                            "status": "COMPLETED", "result": result, "completed_at": at},
+                                   "ConditionExpression": "attribute_not_exists(sk)"}})
+    if len(transactions) > MAX_TRANSACTION_ACTIONS:
+        raise InventoryTransactionError("transaction action limit exceeded")
+    if len(json.dumps(_json_safe(transactions), separators=(",", ":")).encode()) > MAX_TRANSACTION_BYTES:
+        raise InventoryTransactionError("transaction payload limit exceeded")
+    client = table().meta.client
+    try:
+        client.transact_write_items(TransactItems=transactions, ClientRequestToken=command_id)
+    except client.exceptions.TransactionCanceledException as error:
+        existing = table().get_item(Key=command_key).get("Item")
+        if existing and existing.get("request_hash") == request_hash:
+            return {**existing["result"], "idempotent": True}
+        if kind == "SALE":
+            raise InsufficientStockError("insufficient stock") from error
+        raise InventoryTransactionError("inventory transaction rejected") from error
+    return {**result, "idempotent": False}
 
 
 def _write(args: dict, kind: str, product: str, qty: Decimal) -> dict:
     """Event + stock change in one transaction; the event's condition makes a retry a no-op."""
-    shop, wamid, day = args["shop_id"], args["message_id"], shop_day(args.get("at", ""))
+    shop, wamid = args["shop_id"], args["message_id"]
+    day = shop_day(shop, args.get("at", ""))
     evt = {**keys.event(shop, day, wamid, kind, product), "kind": kind, "product": product, "quantity": qty,
            "message_id": wamid, "at": args.get("at", "")}
     stock_key = keys.stock(shop, product)
@@ -98,14 +343,14 @@ def set_stock(args):
 def get_stock(args):
     shop = args["shop_id"]
     wanted = {product_name(p) for p in (args.get("products") or [])}
-    rows = table().query(KeyConditionExpression=Key("pk").eq(f"SHOP#{shop}") & Key("sk").begins_with("STOCK#"))["Items"]
+    rows = query_all(KeyConditionExpression=Key("pk").eq(f"SHOP#{shop}") & Key("sk").begins_with("STOCK#"))
     stock = {r["product"]: float(r["qty"]) for r in rows if not wanted or r["product"] in wanted}
     return {"stock": stock, "unknown": sorted(wanted - set(stock))}
 
 
 def sales_today(args):
-    shop, day = args["shop_id"], shop_day(args.get("at", ""))
-    rows = table().query(KeyConditionExpression=Key("pk").eq(f"SHOP#{shop}") & Key("sk").begins_with(f"EVT#{day}#"))["Items"]
+    shop, day = args["shop_id"], shop_day(args["shop_id"], args.get("at", ""))
+    rows = query_all(KeyConditionExpression=Key("pk").eq(f"SHOP#{shop}") & Key("sk").begins_with(f"EVT#{day}#"))
     sold: dict[str, float] = {}
     for r in rows:
         if r["kind"] == "sale":
