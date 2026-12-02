@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="novamind-logo.png" alt="NovaMind AI logo" width="150" />
+<img src="../novamind-logo.png" alt="NovaMind AI logo" width="150" />
 
 # NovaMind AI
 ### AWS-Powered Agentic Retail Business Intelligence Platform
@@ -73,7 +73,7 @@ Preferences can personalize answer language and level of detail. Supported prefe
 
 The following is the supplied **high-level conceptual architecture**. It illustrates service roles; it is not a live traffic trace.
 
-![NovaMind AI high-level conceptual AWS architecture](Aws_Resource_Pic/NovaMind-AI-Retail-AWS-Architecture.png)
+![NovaMind AI high-level conceptual AWS architecture](../Aws_Resource_Pic/NovaMind-AI-Retail-AWS-Architecture.png)
 
 ### Deployed layers
 
@@ -351,132 +351,132 @@ The diagram summarizes the intended service boundaries at a conceptual level.
 
 These captures show the public project introduction and responsive landing experience.
 
-![Application landing page](Projects_Pics/NovaMind_FrontPage_1.png)
-![Landing page alternate view](Projects_Pics/NovaMind_FrontPage_2.png)
-![Landing page technology section](Projects_Pics/NovaMind_FrontPage_3.png)
-![Landing page architecture section](Projects_Pics/NovaMind_FrontPage_4.png)
-![Landing page final section](Projects_Pics/NovaMind_FrontPage_5.png)
+![Application landing page](NovaMind_FrontPage_1.png)
+![Landing page alternate view](NovaMind_FrontPage_2.png)
+![Landing page technology section](NovaMind_FrontPage_3.png)
+![Landing page architecture section](NovaMind_FrontPage_4.png)
+![Landing page final section](NovaMind_FrontPage_5.png)
 
 ### Login and authentication
 
 The supplied images show the NovaMind sign-in experience and login states.
 
-![Login page](Projects_Pics/NovaMind_LoginPage_1.png)
-![Login page alternate state](Projects_Pics/NovaMind_LoginPage_2.png)
+![Login page](NovaMind_LoginPage_1.png)
+![Login page alternate state](NovaMind_LoginPage_2.png)
 
 ### Business overview dashboard
 
 The overview brings the shop's business signals into one dashboard view.
 
-![Retail overview dashboard](Projects_Pics/NovaMind_Overview_page.png)
+![Retail overview dashboard](NovaMind_Overview_page.png)
 
 ### Inventory management
 
 These screenshots show inventory browsing and stock condition views.
 
-![Inventory management page](Projects_Pics/NovaMind_Inventory_page1.png)
-![Inventory health analysis result](Projects_Pics/06-ai-inventory-health-analysis_Result.png)
-![Smart inventory decisions result](Projects_Pics/08-ai-smart-inventory-decisions_Result.png)
+![Inventory management page](NovaMind_Inventory_page1.png)
+![Inventory health analysis result](06-ai-inventory-health-analysis_Result.png)
+![Smart inventory decisions result](08-ai-smart-inventory-decisions_Result.png)
 ### Sales analytics
 
 The sales workspace and AI result views focus on recorded sales data.
 
-![Sales analytics page](Projects_Pics/NovaMind_Sale_Analytics_page.png)
-![AI sales analytics result](Projects_Pics/01-ai-sales-analytics_Result.png)
+![Sales analytics page](NovaMind_Sale_Analytics_page.png)
+![AI sales analytics result](01-ai-sales-analytics_Result.png)
 
 ### NovaMind Copilot interface
 
 The assistant views show natural-language prompts and rendered responses.
 
-![Copilot page](Projects_Pics/NovaMind_Ai_Assitance_page.png)
-![Copilot response](Projects_Pics/NovaMind_AiAssistance_Result_2.png)
-![Copilot response alternate](Projects_Pics/NovaMind_AiAssistance_Result_3.png)
+![Copilot page](NovaMind_Ai_Assitance_page.png)
+![Copilot response](NovaMind_AiAssistance_Result_2.png)
+![Copilot response alternate](NovaMind_AiAssistance_Result_3.png)
 
 ### AI processing
 
 This capture shows the in-progress assistant processing presentation.
 
-![AI request processing](Projects_Pics/00_NovaMind_AiAssistance_Result_Processing1.png)
+![AI request processing](00_NovaMind_AiAssistance_Result_Processing1.png)
 
 ### AI inventory intelligence
 
 The result demonstrates an AI-generated inventory intelligence response.
 
-![Inventory intelligence answer](Projects_Pics/02-ai-inventory-intelligence_Result.png)
+![Inventory intelligence answer](02-ai-inventory-intelligence_Result.png)
 
 ### Combined Agentic AI intelligence
 
 This example shows a combined business intelligence response view.
 
-![Combined retail intelligence answer](Projects_Pics/03-agentic-business-intelligence_Result.png)
+![Combined retail intelligence answer](03-agentic-business-intelligence_Result.png)
 
 ### Hindi personalization
 
 This image demonstrates a Hindi-language preference/result example.
 
-![Hindi preference example](Projects_Pics/04-agentcore-memory-hindi_Result.png)
+![Hindi preference example](04-agentcore-memory-hindi_Result.png)
 
 ### Product replenishment
 
 The screenshot shows a replenishment analysis example; suggestions are heuristic, not purchase orders.
 
-![Product replenishment analysis](Projects_Pics/05-ai-product-replenishment-analysis_Result.png)
+![Product replenishment analysis](05-ai-product-replenishment-analysis_Result.png)
 
 ### Product availability
 
 The example shows product availability information surfaced by the assistant.
 
-![Product availability answer](Projects_Pics/07-ai-product-availability_Result.png)
+![Product availability answer](07-ai-product-availability_Result.png)
 
 ### AgentCore Memory preferences
 
 The preference page shows the configurable presentation settings.
 
-![Preference settings page](Projects_Pics/NovaMind_Prefrence_page.png)
+![Preference settings page](NovaMind_Prefrence_page.png)
 
 ### Human-in-the-Loop transactions
 
 These views show the transaction review and confirmation experience.
 
-![Transaction review](Projects_Pics/NovaMind_Transaction_page.png)
-![Transaction details](Projects_Pics/NovaMind_Transaction_page1.png)
-![Transaction confirmation state](Projects_Pics/NovaMind_Transaction_page2.png)
+![Transaction review](NovaMind_Transaction_page.png)
+![Transaction details](NovaMind_Transaction_page1.png)
+![Transaction confirmation state](NovaMind_Transaction_page2.png)
 
 ### AWS deployed resources
 
 The supplied AWS console captures document service-level deployment views. Resource status is time-sensitive; consult the dated audit for verification details.
 
-![Amazon Bedrock model evidence](Aws_Resource_Pic/01-aws-bedrock-model.png)
-![AgentCore Runtime evidence](Aws_Resource_Pic/02-aws-agentcore-runtime.png)
-![AgentCore Memory evidence](Aws_Resource_Pic/03-aws-agentcore-memory.png)
-![AWS Lambda functions evidence](Aws_Resource_Pic/04-aws-lambda-functions.png)
-![DynamoDB evidence](Aws_Resource_Pic/05-aws-dynamodb.png)
-![API Gateway evidence](Aws_Resource_Pic/06-aws-api-gateway.png)
-![SQS evidence](Aws_Resource_Pic/07-aws-sqs.png)
-![Cognito evidence](Aws_Resource_Pic/08-aws-cognito.png)
-![Private S3 evidence](Aws_Resource_Pic/09-aws-s3.png)
-![CloudFront evidence](Aws_Resource_Pic/10-aws-cloudfront.png)
-![IAM evidence](Aws_Resource_Pic/11-aws-iam.png)
-![CloudFormation evidence](Aws_Resource_Pic/12-aws-cloudformation.png)
-![CloudWatch logs evidence](Aws_Resource_Pic/13-aws-cloudwatch-logs.png)
+![Amazon Bedrock model evidence](../Aws_Resource_Pic/01-aws-bedrock-model.png)
+![AgentCore Runtime evidence](../Aws_Resource_Pic/02-aws-agentcore-runtime.png)
+![AgentCore Memory evidence](../Aws_Resource_Pic/03-aws-agentcore-memory.png)
+![AWS Lambda functions evidence](../Aws_Resource_Pic/04-aws-lambda-functions.png)
+![DynamoDB evidence](../Aws_Resource_Pic/05-aws-dynamodb.png)
+![API Gateway evidence](../Aws_Resource_Pic/06-aws-api-gateway.png)
+![SQS evidence](../Aws_Resource_Pic/07-aws-sqs.png)
+![Cognito evidence](../Aws_Resource_Pic/08-aws-cognito.png)
+![Private S3 evidence](../Aws_Resource_Pic/09-aws-s3.png)
+![CloudFront evidence](../Aws_Resource_Pic/10-aws-cloudfront.png)
+![IAM evidence](../Aws_Resource_Pic/11-aws-iam.png)
+![CloudFormation evidence](../Aws_Resource_Pic/12-aws-cloudformation.png)
+![CloudWatch logs evidence](../Aws_Resource_Pic/13-aws-cloudwatch-logs.png)
 
 ### Strands Agents SDK evidence
 
 This supplied image documents the project's Strands Agents SDK setup.
 
-![Strands Agents SDK evidence](Aws_Resource_Pic/14-strands-agents-sdk.png)
+![Strands Agents SDK evidence](../Aws_Resource_Pic/14-strands-agents-sdk.png)
 
 ### Technology package evidence
 
 The screenshot records dependency/package evidence associated with the deployment review.
 
-![Technology package proof](Aws_Resource_Pic/15-technology-package-proof.png)
+![Technology package proof](../Aws_Resource_Pic/15-technology-package-proof.png)
 
 ### Technology verification audit
 
 This capture summarizes the technology verification. Individual historical MCP tool attribution remains unavailable in CloudWatch.
 
-![Technology proof audit](Aws_Resource_Pic/16-technology-proof-audit.png)
+![Technology proof audit](../Aws_Resource_Pic/16-technology-proof-audit.png)
 
 ## What I learned
 
