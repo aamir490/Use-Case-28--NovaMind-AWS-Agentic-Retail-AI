@@ -51,7 +51,7 @@ def save_preferences(table, actor, shop, value):
     scope = _scope(table, actor, shop)
     prefs = validate_preferences(value)
     # Explicit snapshots only. No prompt, answer, SKU, price, or token is stored.
-    client().create_event(**scope, eventTimestamp=datetime.now(timezone.utc),
+    client().create_event(**scope, eventTimestamp=datetime.now(timezone.utc), extractionMode="SKIP",
                           payload=[{"conversational": {"role": "USER", "content": {
                               "text": json.dumps({"schema": "retail-preferences-v1", "preferences": prefs}, sort_keys=True)}}}])
     return prefs

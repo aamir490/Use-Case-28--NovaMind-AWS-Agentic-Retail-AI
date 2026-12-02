@@ -376,6 +376,10 @@ def test_memory_opt_in_is_scoped_and_has_short_retention(tmp_path):
         s = memory_statements[0]
         assert set(s["Action"] if isinstance(s["Action"], list) else [s["Action"]]) == expected
         assert s["Resource"] == {"Ref": memory_id}
+        assert s["Condition"] == {
+            "StringEquals": {"bedrock-agentcore:sessionId": "preferences-v1"},
+            "StringLike": {"bedrock-agentcore:actorId": "retail-*"},
+        }
     assert not any("bedrock-agentcore:ListEvents" in str(s["Action"]) for s in _role_statements(t, "tools.handler.retail_handler"))
     prod = Template.from_stack(FoundationStack(__import__("aws_cdk").App(), "MemoryProd", stage="prod", agent_code=str(tmp_path)))
     prod.resource_count_is("AWS::BedrockAgentCore::Memory", 0)
@@ -405,3 +409,26 @@ def test_release_hardening(tpl):
     assert "*" not in str(s3[0]["Resource"])
     key = runtime["AgentRuntimeArtifact"]["CodeConfiguration"]["Code"]["S3"]["Prefix"]
     assert isinstance(key, str) and key in str(s3[0]["Resource"])
+
+
+def test_command_processing_explicit_activation(tmp_path):
+    (tmp_path / "main.py").write_text("print('agent')")
+    for stage, flag, expected in [
+        ("dev", True, True),
+        ("dev", "true", True),
+        ("dev", False, False),
+        ("prod", True, False),
+    ]:
+        app = cdk.App(context={"enableCommandProcessing": flag})
+        t = Template.from_stack(
+            FoundationStack(app, "ActivationTest", stage=stage,
+                            agent_code=str(tmp_path))
+        )
+        mappings = t.find_resources("AWS::Lambda::EventSourceMapping")
+        assert len(mappings) == 2
+        assert all(r["Properties"]["Enabled"] is expected
+                   for r in mappings.values())
+        t.has_resource_properties("AWS::Events::Rule", {
+            "State": "ENABLED" if expected else "DISABLED"
+        })
+        t.resource_count_is("AWS::BedrockAgentCore::Memory", 0)

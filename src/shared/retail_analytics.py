@@ -71,6 +71,29 @@ def find_products(table, shop, query):
             "catalog_incomplete": incomplete}
 
 
+
+def format_inr_paise(amount: int) -> str:
+    """Format integer paise as INR without floating-point arithmetic."""
+    if type(amount) is not int or amount < 0:
+        raise ValueError("invalid INR paise amount")
+
+    whole, fraction = divmod(amount, 100)
+    digits = str(whole)
+
+    if len(digits) > 3:
+        tail = digits[-3:]
+        head = digits[:-3]
+        groups = []
+
+        while head:
+            groups.insert(0, head[-2:])
+            head = head[:-2]
+
+        digits = ",".join(groups + [tail])
+
+    return f"\u20b9{digits}.{fraction:02d}"
+
+
 def sales_summary(table, shop, start, end, sku=None):
     if not 0 <= (end - start).days <= 30:
         raise ValueError("invalid date range")
@@ -86,12 +109,19 @@ def sales_summary(table, shop, start, end, sku=None):
         row = table.get_item(Key=key, ConsistentRead=True).get("Item")
         if row:
             quantity, amount = _num(row.get("sold_quantity", 0)), _money(row.get("sales_paise", 0))
-            days.append({"date": day, "sold_quantity": quantity, "sales_paise": amount})
+            days.append({
+                "date": day,
+                "sold_quantity": quantity,
+                "sales_paise": amount,
+                "sales_display": format_inr_paise(amount),
+            })
             sold += quantity
             sales += amount
     return {"days": days, "currency": "INR", "sku": sku, "from_date": start.isoformat(),
             "to_date": end.isoformat(), "calendar_days": (end-start).days+1,
-            "recorded_days": len(days), "total_sales_paise": sales, "total_sold_quantity": sold,
+            "recorded_days": len(days), "total_sales_paise": sales,
+            "total_sales_display": format_inr_paise(sales),
+            "total_sold_quantity": sold,
             "note": "Totals include recorded aggregates only; missing dates do not prove zero sales."}
 
 

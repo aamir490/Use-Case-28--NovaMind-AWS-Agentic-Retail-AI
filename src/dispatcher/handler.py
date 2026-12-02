@@ -118,7 +118,9 @@ def _ask_retail(command):
     """Only the dispatcher supplies execution context; the queue body carries IDs only."""
     global _agent
     _agent = _agent or boto3.client("bedrock-agentcore")
-    session = hashlib.sha256(f"{command['shop_id']}:{command['actor_sub']}".encode()).hexdigest()
+    session = hashlib.sha256(
+        f"retail-v5:{command['shop_id']}:{command['actor_sub']}".encode()
+    ).hexdigest()
     payload = {"mode": "retail_question", "text": command["request"]["text"],
                "shop_id": command["shop_id"], "command_id": command["command_id"],
                "lease_epoch": str(command["lease_epoch"]), "execution_token": command["execution_token"]}
@@ -135,6 +137,10 @@ def _ask_retail(command):
                                            runtimeSessionId=session, contentType="application/json",
                                            accept="application/json", payload=json.dumps(payload).encode())
     result = json.loads(response["response"].read())
+
+    if result == {"error": "AI_RESPONSE_INCOMPLETE"}:
+        return result
+
     if not isinstance(result, dict) or not isinstance(result.get("reply"), str) or not result["reply"].strip():
         raise ValueError("invalid agent response")
     return {"reply": result["reply"].replace(command["execution_token"], "[redacted]")[:4000]}
@@ -183,6 +189,16 @@ def handle_command(item):
             authorize_shop(commands.table(), command["actor_sub"], shop, "inventory.read")
             result = _ask_retail(command)
             authorize_shop(commands.table(), command["actor_sub"], shop, "inventory.read")
+            if result == {"error": "AI_RESPONSE_INCOMPLETE"}:
+                commands.update_command(
+                    shop, command_id,
+                    status="FAILED",
+                    result={"ok": False, "error": "AI_RESPONSE_INCOMPLETE"},
+                    error_code="AI_RESPONSE_INCOMPLETE",
+                    lease_epoch=epoch
+                )
+                return
+
             commands.update_command(shop, command_id, status="COMPLETED", result=result, lease_epoch=epoch)
         else:
             raise ValueError("unsupported command")

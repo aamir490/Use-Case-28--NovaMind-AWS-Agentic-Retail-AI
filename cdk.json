@@ -1,5 +1,14 @@
 {
   "app": "uv run --locked python app.py",
-  "context": { "stage": "dev" },
-  "watch": { "exclude": ["tests", "**/__pycache__", ".venv"] }
+  "context": {
+    "stage": "dev",
+    "lambdaCodeDir": "build/lambda"
+  },
+  "watch": {
+    "exclude": [
+      "tests",
+      "**/__pycache__",
+      ".venv"
+    ]
+  }
 }

@@ -51,6 +51,121 @@ def test_list_inventory_and_sales_require_current_membership_and_serialize_decim
     assert handler.handler(event("GET /v1/shops/{shop_id}/inventory", shop="rabat-02"), context=None)["statusCode"] == 403
 
 
+def test_sales_category_revenue_is_shop_scoped_and_reconciled(api):
+    handler, table = api
+    day = "2026-12-01"
+    table.put_item(Item={**keys.daily_shop_aggregate("casa-01", day),
+                         "sold_quantity": Decimal("10"), "sales_paise": Decimal("1000")})
+    for sku, amount in [("SKU-A", 600), ("SKU-B", 250), ("SKU-MISSING", 100)]:
+        table.put_item(Item={**keys.daily_sku_aggregate("casa-01", day, sku),
+                             "sold_quantity": Decimal("1"), "sales_paise": Decimal(amount)})
+    table.put_item(Item={**keys.sku("casa-01", "SKU-A"), "name": "Curd", "category": "Dairy"})
+    table.put_item(Item={**keys.sku("casa-01", "SKU-B"), "name": "Oil"})
+    table.put_item(Item={**keys.sku("rabat-02", "SKU-A"), "name": "Wrong shop", "category": "Other"})
+
+    response = handler.handler(event("GET /v1/shops/{shop_id}/sales-summary", shop="casa-01",
+                                     query={"from": day, "to": day}), context=None)
+    result = body(response)
+
+    assert result["total_sales_paise"] == "1000"
+    assert result["category_total_sales_paise"] == "1000"
+    assert result["category_revenue"] == [
+        {"category": "Dairy", "sales_paise": "600"},
+        {"category": "Uncategorized", "sales_paise": "250"},
+        {"category": "Unmapped products", "sales_paise": "100"},
+        {"category": "Unattributed sales", "sales_paise": "50"},
+    ]
+    assert result["category_complete"] is False
+    assert "missing from the catalog" in result["category_note"]
+    assert "Wrong shop" not in response["body"]
+
+
+def test_sales_category_breakdown_withholds_inconsistent_components(api):
+    handler, table = api
+    day = "2026-12-01"
+    table.put_item(Item={**keys.daily_shop_aggregate("casa-01", day),
+                         "sold_quantity": Decimal("1"), "sales_paise": Decimal("100")})
+    table.put_item(Item={**keys.daily_sku_aggregate("casa-01", day, "SKU-A"),
+                         "sold_quantity": Decimal("1"), "sales_paise": Decimal("200")})
+    table.put_item(Item={**keys.sku("casa-01", "SKU-A"), "name": "Curd", "category": "Dairy"})
+
+    result = body(handler.handler(event("GET /v1/shops/{shop_id}/sales-summary", shop="casa-01",
+                                        query={"from": day, "to": day}), context=None))
+
+    assert result["category_revenue"] == [{"category": "Category unavailable", "sales_paise": "100"}]
+    assert result["category_total_sales_paise"] == result["total_sales_paise"] == "100"
+    assert result["category_complete"] is False
+    assert "detailed categories withheld" in result["category_note"]
+
+
+def test_sales_category_limit_never_truncates_primary_daily_totals(api, monkeypatch):
+    handler, table = api
+    monkeypatch.setattr(handler, "MAX_CATEGORY_AGGREGATES", 1)
+    for day, units, revenue, sku in [
+        ("2026-12-01", 2, 100, "SKU-A"),
+        ("2026-12-02", 3, 200, "SKU-B"),
+    ]:
+        table.put_item(Item={**keys.daily_shop_aggregate("casa-01", day),
+                             "sold_quantity": Decimal(units), "sales_paise": Decimal(revenue)})
+        table.put_item(Item={**keys.daily_sku_aggregate("casa-01", day, sku),
+                             "sold_quantity": Decimal(units), "sales_paise": Decimal(revenue)})
+        table.put_item(Item={**keys.sku("casa-01", sku), "name": sku, "category": "Dairy"})
+
+    result = body(handler.handler(event("GET /v1/shops/{shop_id}/sales-summary", shop="casa-01",
+                                        query={"from": "2026-12-01", "to": "2026-12-02"}), context=None))
+
+    assert result["days"] == [
+        {"date": "2026-12-01", "sold_quantity": "2", "sales_paise": "100"},
+        {"date": "2026-12-02", "sold_quantity": "3", "sales_paise": "200"},
+    ]
+    assert result["total_sales_paise"] == result["category_total_sales_paise"] == "300"
+    assert result["category_complete"] is False
+    assert result["category_coverage"] == {
+        "status": "partial",
+        "requested_days": 2,
+        "aggregate_days_scanned": 0,
+        "through_date": None,
+        "aggregate_rows_examined": 1,
+        "aggregate_row_limit": 1,
+        "catalog_complete": True,
+        "invalid_daily_revenue_aggregates": 0,
+    }
+    assert "aggregate read limit reached" in result["category_note"]
+
+
+def test_sales_invalid_daily_revenue_cannot_report_complete_reconciliation(api):
+    handler, table = api
+    day = "2026-12-01"
+    table.put_item(Item={**keys.daily_shop_aggregate("casa-01", day),
+                         "sold_quantity": Decimal("4"), "sales_paise": Decimal("1.5")})
+
+    result = body(handler.handler(event("GET /v1/shops/{shop_id}/sales-summary", shop="casa-01",
+                                        query={"from": day, "to": day}), context=None))
+
+    assert result["days"] == [{"date": day, "sold_quantity": "4", "sales_paise": "1.5"}]
+    assert result["total_sales_paise"] == "0"
+    assert result["category_complete"] is False
+    assert result["category_coverage"]["invalid_daily_revenue_aggregates"] == 1
+    assert "invalid daily revenue aggregates excluded" in result["category_note"]
+
+
+def test_sales_unattributed_fallback_adds_to_existing_category_revenue(api):
+    handler, table = api
+    day = "2026-12-01"
+    table.put_item(Item={**keys.daily_shop_aggregate("casa-01", day),
+                         "sold_quantity": Decimal("2"), "sales_paise": Decimal("100")})
+    table.put_item(Item={**keys.daily_sku_aggregate("casa-01", day, "SKU-A"),
+                         "sold_quantity": Decimal("1"), "sales_paise": Decimal("60")})
+    table.put_item(Item={**keys.sku("casa-01", "SKU-A"), "name": "Special",
+                         "category": "Unattributed sales"})
+
+    result = body(handler.handler(event("GET /v1/shops/{shop_id}/sales-summary", shop="casa-01",
+                                        query={"from": day, "to": day}), context=None))
+
+    assert result["category_revenue"] == [{"category": "Unattributed sales", "sales_paise": "100"}]
+    assert result["category_total_sales_paise"] == result["total_sales_paise"] == "100"
+
+
 def test_command_submission_is_owner_scoped_idempotent_and_awaits_confirmation(api):
     handler, table = api
     key = str(uuid4())
@@ -134,3 +249,66 @@ def test_viewer_can_submit_question_but_cannot_submit_mutation(api):
                                      body=json.dumps({"request": {"kind": "RESTOCK", "lines": [{"sku": "SKU-MILK-001", "quantity": 1}]}}),
                                      headers={"idempotency-key": str(uuid4())}), None)
     assert response["statusCode"] == 403
+
+
+
+def test_inventory_catalog_enrichment(api):
+    handler, table = api
+
+    for sku, name, category, quantity, level in [
+        ("SKU-A", "Curd 400 g", "Dairy", 2, 10),
+        ("SKU-B", "Soybean oil 1 L", "Cooking oils", 0, 5),
+    ]:
+        table.put_item(Item={
+            **keys.inventory("casa-01", sku),
+            "quantity": Decimal(quantity)
+        })
+        table.put_item(Item={
+            **keys.sku("casa-01", sku),
+            "name": name,
+            "category": category,
+            "unit": "pack",
+            "reorder_level": Decimal(level)
+        })
+
+    table.put_item(Item={
+        **keys.sku("rabat-02", "SKU-A"),
+        "name": "Other shop product"
+    })
+
+    route = "GET /v1/shops/{shop_id}/inventory"
+
+    response = handler.handler(
+        event(route, shop="casa-01", query={"limit": "1"}),
+        context=None
+    )
+
+    assert response["statusCode"] == 200
+    first = body(response)
+
+    assert first["items"] == [{
+        "sku": "SKU-A",
+        "quantity": "2",
+        "name": "Curd 400 g",
+        "category": "Dairy",
+        "unit": "pack",
+        "reorder_level": "10"
+    }]
+
+    assert first["next_cursor"]
+
+    second = body(handler.handler(
+        event(route, shop="casa-01", query={
+            "limit": "1",
+            "cursor": first["next_cursor"]
+        }),
+        context=None
+    ))
+
+    assert second["items"][0]["name"] == "Soybean oil 1 L"
+    assert second["items"][0]["quantity"] == "0"
+
+    assert handler.handler(
+        event(route, shop="rabat-02"),
+        context=None
+    )["statusCode"] == 403

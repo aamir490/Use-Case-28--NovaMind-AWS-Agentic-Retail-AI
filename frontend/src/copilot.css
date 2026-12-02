@@ -1,0 +1,137 @@
+/* NovaMind Copilot 2.0 - scoped workspace styles */
+.shell .copilot-layout{grid-template-columns:minmax(0,1fr);gap:18px}
+.copilot-chat{min-width:0;width:100%}
+.copilot-chat .chathead h2{font-size:clamp(23px,2.4vw,32px)}
+.copilot-chat .chatlogo{flex-shrink:0;width:56px;height:56px}
+.copilot-conversation{position:relative;max-height:65dvh;min-height:300px;overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:20px}
+.copilot-conversation .usermessage{max-width:85%}
+.copilot-conversation .copilot-answer{width:100%;max-width:100%;min-width:0;padding:22px;white-space:normal;animation:enter .35s ease-out}
+.copilot-answer-head{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;border-bottom:1px solid var(--edge);padding-bottom:14px;margin-bottom:18px}
+.copilot-answer-head strong{font-size:15px}
+.copilot-answer-head small{display:block;color:var(--muted);font-size:12px;margin-top:4px}
+.copilot-markdown{min-width:0;font-size:15px;line-height:1.8;overflow-wrap:anywhere}
+.copilot-markdown p{font-size:inherit!important;line-height:1.8;margin:10px 0;color:var(--ink)}
+.copilot-markdown strong{font-size:inherit;font-weight:700}
+.copilot-markdown h1,.copilot-markdown h2,.copilot-markdown h3,.copilot-markdown h4{color:var(--ink);margin:22px 0 10px;line-height:1.35}
+.copilot-markdown h1{font-size:25px}
+.copilot-markdown h2{font-size:22px}
+.copilot-markdown h3{font-size:19px;color:var(--accent)}
+.copilot-markdown ul,.copilot-markdown ol{padding-left:25px;margin:12px 0}
+.copilot-markdown li{margin:6px 0}
+.copilot-markdown blockquote{border-left:3px solid var(--accent);padding:10px 16px;margin:16px 0;background:var(--canvas);border-radius:5px}
+.copilot-markdown hr{border:0;border-top:1px solid var(--edge);margin:22px 0}
+.copilot-markdown pre{background:var(--canvas);padding:16px;border-radius:10px;overflow-x:auto}
+.copilot-markdown code{background:var(--canvas);border-radius:4px;padding:2px 5px;font-size:.9em}
+.copilot-table{overflow-x:auto;max-width:100%;border:1px solid var(--edge);border-radius:12px;margin:18px 0;overscroll-behavior-inline:contain}
+.copilot-table table{width:100%;min-width:550px;white-space:normal;font-size:13px;line-height:1.6}
+.copilot-table th{position:static;color:var(--ink);font-size:12px;text-transform:none;letter-spacing:0;background:var(--canvas)}
+.copilot-table td,.copilot-table th{padding:12px 14px;vertical-align:top}
+.copilot-table tbody tr:nth-child(even){background:var(--canvas)}
+.copilot-table tbody tr:last-child td{border-bottom:0}
+.copilot-composer{position:sticky;bottom:0;z-index:2;padding:14px;border:1px solid var(--edge);background:var(--surface);border-radius:14px;box-shadow:var(--shadow)}
+.copilot-composer textarea{display:block;min-height:80px;font-size:15px}
+.copilot-composer-bar{display:flex;justify-content:space-between;align-items:center;gap:10px;margin-top:10px;flex-wrap:wrap}
+.copilot-composer-bar small{color:var(--muted)}
+.copilot-composer-bar button{min-width:155px}
+.copilot-activity{background:linear-gradient(125deg,var(--surface2),var(--canvas));border:1px solid var(--edge);border-radius:16px;padding:18px}
+.copilot-activity-head{display:flex;align-items:center;gap:16px}
+.copilot-orb{position:relative;width:58px;height:58px;flex-shrink:0;border-radius:50%;display:grid;place-items:center;background:radial-gradient(circle,#818cf877,#6366f122);color:var(--accent);box-shadow:0 0 24px #6366f133}
+.copilot-orb>svg{position:relative;z-index:1}
+.copilot-orb i{position:absolute;inset:3px;border:2px dashed #818cf8;border-radius:50%;opacity:.65}
+.is-running .copilot-orb i{animation:copilot-spin 6s linear infinite}
+.is-running .copilot-orb>svg{animation:copilot-pulse 2s ease-in-out infinite}
+.copilot-activity.is-paused{border-color:color-mix(in srgb,var(--warn) 48%,var(--edge));background:linear-gradient(125deg,color-mix(in srgb,var(--warn) 8%,var(--surface2)),var(--canvas))}
+.copilot-activity.is-paused .copilot-orb{color:var(--warn);background:color-mix(in srgb,var(--warn) 14%,var(--surface));box-shadow:none}
+.copilot-activity-title{flex:1;min-width:0;display:grid;gap:3px}
+.copilot-activity-title strong{font-size:17px}
+.copilot-activity-title small,.copilot-activity-meta small{font-size:12px;color:var(--muted)}
+.copilot-activity-meta{text-align:right;display:grid;gap:5px}
+.copilot-activity-meta span{font-size:11px;font-weight:700;color:var(--accent);letter-spacing:.6px}
+.copilot-progress{height:5px;background:var(--edge);border-radius:8px;overflow:hidden;position:relative;margin:18px 0}
+.copilot-progress i{display:block;width:30%;height:100%;background:linear-gradient(90deg,#4168e9,#a78bfa,#2dd4bf);border-radius:8px;animation:copilot-sweep 1.8s ease-in-out infinite}
+.copilot-progress.complete{background:var(--good)}
+.copilot-progress.failed{background:var(--bad)}
+.copilot-progress.paused{background:linear-gradient(90deg,var(--warn) 42%,var(--edge) 42%)}
+.copilot-steps{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px}
+.copilot-step{display:flex;align-items:center;gap:9px;padding:11px;background:var(--surface);border:1px solid var(--edge);border-radius:10px;font-size:12px;color:var(--muted)}
+.copilot-step b{display:grid;place-items:center;width:24px;height:24px;flex-shrink:0;border-radius:50%;background:var(--surface2)}
+.copilot-step.done{color:var(--good)}
+.copilot-step.running{color:var(--accent);border-color:var(--accent)}
+.copilot-step.failed{color:var(--bad)}
+.copilot-step.paused{color:var(--warn);border-color:color-mix(in srgb,var(--warn) 55%,var(--edge))}
+.copilot-telemetry-note{display:block;color:var(--muted);margin-top:12px;font-size:11px}
+.copilot-thinking{display:flex;align-items:center;gap:6px;padding:12px;color:var(--muted)}
+.copilot-thinking span{width:7px;height:7px;border-radius:50%;background:var(--accent);animation:copilot-pulse 1.3s ease-in-out infinite}
+.copilot-thinking span:nth-child(2){animation-delay:.15s}
+.copilot-thinking span:nth-child(3){animation-delay:.3s}
+.copilot-thinking small{margin-left:8px}
+.copilot-capabilities summary{cursor:pointer;color:var(--accent)}
+.copilot-capabilities summary h2{display:inline-block;margin:4px 0 4px 12px;font-size:19px}
+.copilot-capability-grid{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:16px;padding:15px 0}
+.copilot-inline-meta{display:inline-flex!important;align-items:center;gap:7px;flex-wrap:wrap}
+.copilot-meta-separator{display:inline-block;width:4px;height:4px;border-radius:50%;background:currentColor;opacity:.52;flex:none}
+@keyframes copilot-spin{to{transform:rotate(360deg)}}
+@keyframes copilot-pulse{50%{opacity:.45;transform:scale(.85)}}
+@keyframes copilot-sweep{from{transform:translateX(-110%)}to{transform:translateX(440%)}}
+@media(max-width:900px){
+ .copilot-capability-grid{grid-template-columns:repeat(2,minmax(0,1fr))}
+ .copilot-conversation{padding:12px;max-height:60dvh}
+ .copilot-conversation .copilot-answer{padding:15px}
+ .copilot-markdown{font-size:14px}
+}
+@media(max-width:600px){
+ .copilot-steps{grid-template-columns:1fr}
+ .copilot-activity-head{flex-wrap:wrap}
+ .copilot-activity-meta{text-align:left}
+ .copilot-composer-bar button{width:100%}
+ .copilot-capability-grid{grid-template-columns:1fr}
+ .copilot-conversation .usermessage{max-width:100%}
+ .copilot-capabilities summary h2{display:block;margin-left:0}
+}
+@media(prefers-reduced-motion:reduce){
+ .copilot-layout *,.copilot-layout *::before,.copilot-layout *::after{
+   animation:none!important;transition:none!important
+ }
+}
+
+
+/* FULL REPORT READING MODE */
+.copilot-chat .copilot-conversation.is-expanded {
+    height: auto;
+    max-height: none;
+    min-height: 300px;
+    overflow: visible;
+    overscroll-behavior: auto;
+}
+
+.copilot-conversation.is-expanded .copilot-answer {
+    width: 100%;
+    max-width: 100%;
+    height: auto;
+    flex-shrink: 0;
+}
+
+.copilot-conversation.is-expanded .copilot-markdown {
+    font-size: 15px;
+    line-height: 1.85;
+}
+
+.copilot-conversation.is-expanded .copilot-table {
+    overflow-x: auto;
+}
+
+
+
+/* COPILOT STOP CONTROL */
+.copilot-composer-bar .copilot-stop {
+    background: rgba(239,68,68,.09);
+    color: var(--bad);
+    border: 1px solid var(--bad);
+    min-width: 130px;
+    margin-left: auto;
+}
+
+.copilot-stop:hover:not(:disabled) {
+    background: rgba(239,68,68,.18);
+}
+

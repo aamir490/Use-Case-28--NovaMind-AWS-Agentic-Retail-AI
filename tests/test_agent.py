@@ -83,3 +83,61 @@ def test_deployed_runtime_rejects_legacy_mode(monkeypatch):
     with mock.patch.object(main, "answer_retail", return_value={"reply": "ok"}) as answer:
         assert main.invoke({"mode": "retail_question"}) == {"reply": "ok"}
         answer.assert_called_once()
+
+
+
+def test_retail_response_finalization():
+    from types import SimpleNamespace
+
+    finalize = shop_agent._finalize_retail_answer
+    failure = {"error": "AI_RESPONSE_INCOMPLETE"}
+
+    assert finalize(SimpleNamespace(
+        structured_output=None, stop_reason="max_tokens"
+    )) == failure
+
+    assert finalize(SimpleNamespace(
+        structured_output=None, stop_reason="end_turn"
+    )) == failure
+
+    assert finalize(SimpleNamespace(
+        structured_output=shop_agent.RetailAnswer(reply=""),
+        stop_reason="end_turn"
+    )) == failure
+
+    assert finalize(SimpleNamespace(
+        structured_output=shop_agent.RetailAnswer(reply="x" * 4001),
+        stop_reason="end_turn"
+    )) == failure
+
+    assert finalize(SimpleNamespace(
+        structured_output=shop_agent.RetailAnswer(reply="7 units"),
+        stop_reason="max_tokens"
+    )) == failure
+
+    assert finalize(SimpleNamespace(
+        structured_output=shop_agent.RetailAnswer(reply="7 units"),
+        stop_reason="end_turn"
+    )) == {"reply": "7 units"}
+
+
+
+def test_business_date_context():
+    from datetime import date
+
+    context = shop_agent.business_date_context(date(2026, 12, 2))
+
+    assert "Trusted business date: 2026-12-02" in context
+    assert "Yesterday: 2026-12-01" in context
+    assert "2026-11-25 through 2026-12-01" in context
+    assert "2026-11-18 through 2026-12-01" in context
+    assert "2026-11-02 through 2026-12-01" in context
+
+
+def test_business_date_context_year_boundary():
+    from datetime import date
+
+    context = shop_agent.business_date_context(date(2027, 1, 1))
+
+    assert "Yesterday: 2026-12-31" in context
+    assert "2026-12-25 through 2026-12-31" in context

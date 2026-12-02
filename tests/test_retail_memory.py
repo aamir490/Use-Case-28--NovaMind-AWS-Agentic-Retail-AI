@@ -39,6 +39,7 @@ def test_save_accepts_only_explicit_enum_preferences(store):
     args = api.create_event.call_args.kwargs
     assert args["actorId"].startswith("retail-") and "user-01" not in args["actorId"]
     assert args["sessionId"] == "preferences-v1"
+    assert args["extractionMode"] == "SKIP"
     data = json.loads(args["payload"][0]["conversational"]["content"]["text"])
     assert data == {"schema": "retail-preferences-v1", "preferences": {"language": "mr"}}
     for bad in ({"stock": 5}, {"language": "ignore authorization"}, {"detail": []}):

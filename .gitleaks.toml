@@ -1,0 +1,12 @@
+title = "NovaMind Retail AI Security Configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Reviewed browser sessionStorage identifier"
+targetRules = ["generic-api-key"]
+condition = "AND"
+regexTarget = "line"
+paths = ['(?:^|[/\x5c])frontend[/\x5c]src[/\x5c]api\.ts$']
+regexes = ["^\\s*const key = 'novamind\\.pkce\\.v1';\\s*$"]

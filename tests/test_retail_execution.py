@@ -235,3 +235,23 @@ def test_command_status_never_exposes_execution_token(retail, monkeypatch):
     assert response["statusCode"] == 200
     assert lease["execution_token"] not in response["body"]
     assert "execution_token" not in json.loads(response["body"])
+
+
+
+def test_incomplete_ai_response_is_terminal(retail, monkeypatch):
+    row = make_command({"kind": "QUESTION", "text": "Detailed report"})
+    envelope = published(retail, row)
+
+    ask = mock.Mock(return_value={"error": "AI_RESPONSE_INCOMPLETE"})
+    monkeypatch.setattr(dispatcher, "_ask_retail", ask)
+
+    dispatcher.handle_command(envelope)
+
+    stored = commands.get_command("casa-01", row["command_id"])
+
+    assert stored["status"] == "FAILED"
+    assert stored["error_code"] == "AI_RESPONSE_INCOMPLETE"
+    assert "execution_token" not in stored
+
+    dispatcher.handle_command(envelope)
+    assert ask.call_count == 1

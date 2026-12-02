@@ -56,9 +56,19 @@ class FoundationStack(Stack):
             dead_letter_queue=sqs.DeadLetterQueue(queue=command_dlq, max_receive_count=3),
         )
 
+        from pathlib import Path as _LambdaPath
+
+        package = self.node.try_get_context("lambdaCodeDir")
+        lambda_source = SRC
+
+        if package is not None:
+            lambda_source = str(_LambdaPath(SRC).resolve().parent / package)
+            if not (_LambdaPath(lambda_source) / "boto3" / "__init__.py").is_file():
+                raise ValueError("Run scripts/build_lambda.py before synthesis")
+
         common = dict(
             runtime=lambda_.Runtime.PYTHON_3_13, architecture=lambda_.Architecture.ARM_64,
-            code=lambda_.Code.from_asset(SRC, exclude=["**/__pycache__", "*.egg-info"]),
+            code=lambda_.Code.from_asset(lambda_source, exclude=["**/__pycache__", "*.egg-info"]),
             memory_size=256, tracing=lambda_.Tracing.ACTIVE,
         )
 
@@ -115,6 +125,21 @@ class FoundationStack(Stack):
         hosted_ui = user_pool.add_domain("HostedUi", cognito_domain=cognito.CognitoDomainOptions(
             domain_prefix=f"novamind-retail-{stage}"))
 
+        # Premium managed login for the existing dev workspace.
+        if stage == "dev":
+            hosted_ui.node.default_child.add_property_override(
+                "ManagedLoginVersion", 2
+            )
+            branding = cognito.CfnManagedLoginBranding(
+                self, "RetailManagedLoginBranding",
+                user_pool_id=user_pool.user_pool_id,
+                client_id=spa_client.user_pool_client_id,
+                use_cognito_provided_values=False,
+            )
+            from infra.retail_branding import apply_retail_branding
+            apply_retail_branding(branding)
+            branding.node.add_dependency(hosted_ui)
+
         tools = lambda_.Function(                                             # Part 4: stock and sales tools
             self, "Tools", function_name=f"{prefix}-tools", handler="tools.handler.retail_handler", timeout=Duration.seconds(10), log_group=log_group("Tools"),
             environment={"TABLE_NAME": table.table_name}, **common,
@@ -124,9 +149,10 @@ class FoundationStack(Stack):
             log_group=log_group("CommandPublisher"),
             environment={"TABLE_NAME": table.table_name, "COMMAND_QUEUE_URL": command_queue.queue_url}, **common,
         )
+        processing_enabled = stage == "dev" and self.node.try_get_context("enableCommandProcessing") in (True, "true")
         command_publisher.add_event_source(sources.DynamoEventSource(
             table, starting_position=lambda_.StartingPosition.LATEST, batch_size=10,
-            report_batch_item_failures=True, enabled=False,
+            report_batch_item_failures=True, enabled=processing_enabled,
         ))
         command_reconciler = lambda_.Function(
             self, "CommandReconciler", function_name=f"{prefix}-commandreconciler", handler="commands.handler.reconcile", timeout=Duration.seconds(30),
@@ -142,7 +168,7 @@ class FoundationStack(Stack):
             log_group=log_group("WebApi"), environment={"TABLE_NAME": table.table_name}, **common,
         )
         events.Rule(
-            self, "CommandReconciliationSchedule", rule_name=f"{prefix}-reconcile", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=False,
+            self, "CommandReconciliationSchedule", rule_name=f"{prefix}-reconcile", schedule=events.Schedule.rate(Duration.minutes(5)), enabled=processing_enabled,
             targets=[event_targets.LambdaFunction(command_reconciler)],
         )
         gateway = ShopToolsGateway(self, "ToolsGateway", stage=stage, tools_fn=tools)   # Part 4: tools over MCP
@@ -156,7 +182,7 @@ class FoundationStack(Stack):
             **common,
         )
         # One durable retail command per invocation; disabled until release validation.
-        dispatcher.add_event_source(sources.SqsEventSource(command_queue, batch_size=1, report_batch_item_failures=True, enabled=False))
+        dispatcher.add_event_source(sources.SqsEventSource(command_queue, batch_size=1, report_batch_item_failures=True, enabled=processing_enabled))
 
         # least privilege: retail functions use scoped partition keys
         def rows(actions, prefixes, *, transaction=False):
@@ -197,10 +223,15 @@ class FoundationStack(Stack):
             memory_id = memory.get_att("MemoryId").to_string()
             for fn in (dispatcher, web_api):
                 fn.add_environment("RETAIL_MEMORY_ID", memory_id)
+            memory_conditions = {
+                "StringEquals": {"bedrock-agentcore:sessionId": "preferences-v1"},
+                "StringLike": {"bedrock-agentcore:actorId": "retail-*"},
+            }
             dispatcher.add_to_role_policy(iam.PolicyStatement(
-                actions=["bedrock-agentcore:ListEvents"], resources=[memory.ref]))
+                actions=["bedrock-agentcore:ListEvents"], resources=[memory.ref], conditions=memory_conditions))
             web_api.add_to_role_policy(iam.PolicyStatement(
-                actions=["bedrock-agentcore:ListEvents", "bedrock-agentcore:CreateEvent"], resources=[memory.ref]))
+                actions=["bedrock-agentcore:ListEvents", "bedrock-agentcore:CreateEvent"],
+                resources=[memory.ref], conditions=memory_conditions))
             CfnOutput(self, "PreferenceMemoryId", value=memory_id)
 
         api = apigw.HttpApi(

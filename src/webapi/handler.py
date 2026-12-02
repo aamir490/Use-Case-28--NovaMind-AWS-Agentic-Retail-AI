@@ -2,7 +2,7 @@
 import base64
 import json
 import os
-from datetime import date
+from datetime import date, timedelta
 from decimal import Decimal
 from uuid import UUID, uuid4
 
@@ -18,6 +18,8 @@ from shared.catalog import CatalogContractError, validate_shop_id, validate_sku
 MAX_BODY_BYTES = 8_192
 MAX_PAGE_SIZE = 100
 MAX_SALES_DAYS = 31
+MAX_CATEGORY_AGGREGATES = 5_000
+MAX_CATEGORY_PRODUCTS = 500
 _table = None
 
 
@@ -173,14 +175,73 @@ def _list_shops(actor_sub: str) -> dict:
 
 def _inventory(actor_sub: str, shop_id: str, event: dict) -> dict:
     authorize_shop(table(), actor_sub, shop_id, "inventory.read")
-    args = {"KeyConditionExpression": Key("pk").eq(f"SHOP#{shop_id}") & Key("sk").begins_with("INV#"),
-            "Limit": _page_size(event)}
+
+    pk = f"SHOP#{shop_id}"
+    args = {
+        "KeyConditionExpression": Key("pk").eq(pk) &
+        Key("sk").begins_with("INV#"),
+        "Limit": _page_size(event)
+    }
+
     cursor = _decode_cursor(_query(event, "cursor"), shop_id)
     if cursor:
         args["ExclusiveStartKey"] = cursor
+
     page = table().query(**args)
-    return {"items": [{"sku": item["sk"].removeprefix("INV#"), "quantity": item.get("quantity", Decimal(0))}
-                      for item in page.get("Items", [])], "next_cursor": _encode_cursor(page.get("LastEvaluatedKey"))}
+    inventory = page.get("Items", [])
+
+    skus = {
+        item["sk"].removeprefix("INV#")
+        for item in inventory
+    }
+
+    catalog_by_sku = {}
+
+    if skus:
+        catalog_args = {
+            "KeyConditionExpression": Key("pk").eq(pk) &
+            Key("sk").between(
+                "SKU#" + min(skus),
+                "SKU#" + max(skus)
+            )
+        }
+
+        while True:
+            catalog_page = table().query(**catalog_args)
+
+            for product in catalog_page.get("Items", []):
+                sku = product["sk"].removeprefix("SKU#")
+                if sku in skus:
+                    catalog_by_sku[sku] = product
+
+            if not catalog_page.get("LastEvaluatedKey"):
+                break
+
+            catalog_args["ExclusiveStartKey"] = catalog_page["LastEvaluatedKey"]
+
+    items = []
+
+    for item in inventory:
+        sku = item["sk"].removeprefix("INV#")
+        product = catalog_by_sku.get(sku, {})
+
+        row = {
+            "sku": sku,
+            "quantity": item.get("quantity", Decimal(0))
+        }
+
+        for field in ("name", "category", "unit", "reorder_level"):
+            if product.get(field) is not None:
+                row[field] = product[field]
+
+        items.append(row)
+
+    authorize_shop(table(), actor_sub, shop_id, "inventory.read")
+
+    return {
+        "items": items,
+        "next_cursor": _encode_cursor(page.get("LastEvaluatedKey"))
+    }
 
 
 def _sales_summary(actor_sub: str, shop_id: str, event: dict) -> dict:
@@ -191,20 +252,154 @@ def _sales_summary(actor_sub: str, shop_id: str, event: dict) -> dict:
         raise ValueError("from and to must be ISO dates") from None
     if end < start or (end - start).days > MAX_SALES_DAYS:
         raise ValueError("invalid sales date range")
-    query = {"KeyConditionExpression": Key("pk").eq(f"SHOP#{shop_id}") &
-             Key("sk").between(f"AGG#DAY#{start.isoformat()}", f"AGG#DAY#{end.isoformat()}~")}
-    days = []
-    while True:
-        page = table().query(**query)
-        for item in page.get("Items", []):
-            day = item["sk"].removeprefix("AGG#DAY#")
-            if len(day) == 10:
-                days.append({"date": day, "sold_quantity": item.get("sold_quantity", Decimal(0)),
-                             "sales_paise": item.get("sales_paise", Decimal(0))})
-        if not page.get("LastEvaluatedKey"):
+
+    def valid_paise(value):
+        return (not isinstance(value, bool) and isinstance(value, (int, Decimal)) and
+                Decimal(value).is_finite() and Decimal(value) >= 0 and
+                Decimal(value) == Decimal(value).to_integral_value())
+
+    # Primary daily totals are bounded by the validated date window, never by the
+    # optional category-detail row limit.
+    days, valid_day_totals, invalid_daily_revenue = [], [], 0
+    calendar_days = (end - start).days + 1
+    for offset in range(calendar_days):
+        day = (start + timedelta(days=offset)).isoformat()
+        item = table().get_item(Key=keys.daily_shop_aggregate(shop_id, day), ConsistentRead=True).get("Item")
+        if not item:
+            continue
+        revenue = item.get("sales_paise", Decimal(0))
+        days.append({"date": day, "sold_quantity": item.get("sold_quantity", Decimal(0)),
+                     "sales_paise": revenue})
+        if valid_paise(revenue):
+            valid_day_totals.append(Decimal(revenue))
+        else:
+            invalid_daily_revenue += 1
+
+    # Category detail is best-effort and bounded independently. Querying one day
+    # at a time makes the fully covered portion explicit when the limit is hit.
+    rows, aggregates_incomplete, aggregate_days_scanned = [], False, 0
+    category_through_date = None
+    for offset in range(calendar_days):
+        day = (start + timedelta(days=offset)).isoformat()
+        category_query = {
+            "KeyConditionExpression": Key("pk").eq(f"SHOP#{shop_id}") &
+                                      Key("sk").begins_with(f"AGG#DAY#{day}#SKU#"),
+            "ConsistentRead": True,
+        }
+        while True:
+            remaining = MAX_CATEGORY_AGGREGATES - len(rows)
+            if remaining <= 0:
+                aggregates_incomplete = True
+                break
+            category_query["Limit"] = min(1_000, remaining)
+            page = table().query(**category_query)
+            rows.extend(page.get("Items", []))
+            if not page.get("LastEvaluatedKey"):
+                aggregate_days_scanned += 1
+                category_through_date = day
+                break
+            if len(rows) >= MAX_CATEGORY_AGGREGATES:
+                aggregates_incomplete = True
+                break
+            category_query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+        if aggregates_incomplete:
             break
-        query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
-    return {"days": sorted(days, key=lambda item: item["date"])}
+
+    sku_sales, invalid_records = {}, 0
+    for item in rows:
+        suffix = item["sk"].removeprefix("AGG#DAY#")
+        day, marker, sku = suffix.partition("#SKU#")
+        amount = item.get("sales_paise", Decimal(0))
+        if len(day) != 10 or marker != "#SKU#" or not sku or not valid_paise(amount):
+            invalid_records += 1
+            continue
+        sku_sales[sku] = sku_sales.get(sku, Decimal(0)) + Decimal(amount)
+
+    catalog, catalog_incomplete = {}, False
+    if sku_sales:
+        catalog_query = {
+            "KeyConditionExpression": Key("pk").eq(f"SHOP#{shop_id}") & Key("sk").begins_with("SKU#"),
+            "ConsistentRead": True,
+        }
+        examined = 0
+        while examined < MAX_CATEGORY_PRODUCTS:
+            catalog_query["Limit"] = min(100, MAX_CATEGORY_PRODUCTS - examined)
+            page = table().query(**catalog_query)
+            products = page.get("Items", [])
+            examined += len(products)
+            for product in products:
+                catalog[product["sk"].removeprefix("SKU#")] = product
+            if not page.get("LastEvaluatedKey"):
+                break
+            if examined >= MAX_CATEGORY_PRODUCTS:
+                catalog_incomplete = True
+                break
+            catalog_query["ExclusiveStartKey"] = page["LastEvaluatedKey"]
+
+    categories, unmapped, uncategorized = {}, 0, 0
+    for sku, amount in sku_sales.items():
+        product = catalog.get(sku)
+        category = product.get("category") if product else None
+        if not product:
+            category, unmapped = "Unmapped products", unmapped + 1
+        elif not isinstance(category, str) or not category.strip():
+            category, uncategorized = "Uncategorized", uncategorized + 1
+        else:
+            category = category.strip()
+        categories[category] = categories.get(category, Decimal(0)) + amount
+
+    recorded_total = sum(valid_day_totals, Decimal(0))
+    component_total = sum(categories.values(), Decimal(0))
+    complete = not (aggregates_incomplete or catalog_incomplete or invalid_records or
+                    invalid_daily_revenue or unmapped or uncategorized)
+    notes = []
+    if component_total <= recorded_total:
+        difference = recorded_total - component_total
+        if difference:
+            categories["Unattributed sales"] = categories.get("Unattributed sales", Decimal(0)) + difference
+            complete = False
+            notes.append(f"{int(difference)} paise has no usable SKU aggregate")
+    else:
+        difference = component_total - recorded_total
+        categories = {"Category unavailable": recorded_total} if recorded_total else {}
+        complete = False
+        notes.append(f"SKU aggregates exceed recorded shop revenue by {int(difference)} paise; detailed categories withheld")
+    if aggregates_incomplete:
+        notes.append("aggregate read limit reached")
+    if catalog_incomplete:
+        notes.append("catalog read limit reached")
+    if invalid_records:
+        notes.append(f"{invalid_records} invalid aggregate records ignored")
+    if invalid_daily_revenue:
+        notes.append(f"{invalid_daily_revenue} invalid daily revenue aggregates excluded from reconciliation")
+    if unmapped:
+        notes.append(f"{unmapped} SKUs are missing from the catalog")
+    if uncategorized:
+        notes.append(f"{uncategorized} catalog products have no category")
+
+    category_rows = [{"category": category, "sales_paise": amount}
+                     for category, amount in sorted(categories.items(), key=lambda pair: (-pair[1], pair[0]))]
+    category_total = sum((row["sales_paise"] for row in category_rows), Decimal(0))
+    authorize_shop(table(), actor_sub, shop_id, "inventory.read")
+    return {
+        "days": sorted(days, key=lambda item: item["date"]),
+        "total_sales_paise": recorded_total,
+        "category_revenue": category_rows,
+        "category_total_sales_paise": category_total,
+        "category_complete": complete,
+        "category_note": ("Category revenue fully reconciles to valid recorded shop revenue."
+                          if complete else "Partial category coverage. Category totals reconcile only to valid recorded daily revenue; " + "; ".join(notes) + "."),
+        "category_coverage": {
+            "status": "complete" if complete else "partial",
+            "requested_days": calendar_days,
+            "aggregate_days_scanned": aggregate_days_scanned,
+            "through_date": category_through_date,
+            "aggregate_rows_examined": len(rows),
+            "aggregate_row_limit": MAX_CATEGORY_AGGREGATES,
+            "catalog_complete": not catalog_incomplete,
+            "invalid_daily_revenue_aggregates": invalid_daily_revenue,
+        },
+    }
 
 
 def handler(event, context):
@@ -268,7 +463,45 @@ def handler(event, context):
         return _error(409, "confirmation rejected")
     except (ValueError, CatalogContractError):
         return _error(400, "invalid request")
-    except ClientError:
+    except ClientError as error:
+        import logging
+        logging.getLogger(__name__).error(
+            "Web API AWS failure: operation=%s code=%s",
+            error.operation_name,
+            error.response.get("Error", {}).get("Code", "Unknown")
+        )
         return _error(500, "internal error")
-    except Exception:
+    except Exception as error:
+        import logging
+        import boto3
+        import botocore
+        import traceback
+
+        frames = traceback.extract_tb(error.__traceback__)
+        frame = frames[-1] if frames else None
+
+        logging.getLogger(__name__).error(
+            "Web API failure: type=%s function=%s line=%s boto3=%s botocore=%s",
+            type(error).__name__,
+            frame.name if frame else "unknown",
+            frame.lineno if frame else 0,
+            boto3.__version__,
+            botocore.__version__
+        )
+
+        if "preferences" in event.get("routeKey", ""):
+            try:
+                from shared import retail_memory
+                model = retail_memory.client().meta.service_model
+                members = model.operation_model("CreateEvent").input_shape.members
+                logging.getLogger(__name__).error(
+                    "Memory SDK supports extractionMode: %s",
+                    "extractionMode" in members
+                )
+            except Exception as diagnostic:
+                logging.getLogger(__name__).error(
+                    "Memory SDK diagnostic: %s",
+                    type(diagnostic).__name__
+                )
+
         return _error(500, "internal error")
