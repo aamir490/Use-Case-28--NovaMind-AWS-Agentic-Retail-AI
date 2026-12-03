@@ -908,3 +908,88 @@ NovaMind AI is a derivative of [`corner-shop-ai`](https://github.com/ozmane1/cor
 ---
 
 **Built By Aamir**
+
+---
+
+## Portfolio v1.1 - Agentic Decision Intelligence
+
+### Q1. Is this project just database extraction?
+
+No. Database extraction is one component of the system.
+The application interprets natural-language business objectives,
+gathers evidence through MCP tools, proposes purchasing decisions
+and validates the recommendations using deterministic Python logic.
+
+### Q2. Explain a demonstrated agentic business decision.
+
+A retailer requested replenishment of only 30 inventory units
+across five critical products without specifying product names.
+
+The deployed AgentCore Runtime V7 recommended:
+
+| Product | Suggested purchase |
+|---|---:|
+| Shaving cream | 13 |
+| Soybean oil | 5 |
+| Multigrain bread | 5 |
+| Rava | 4 |
+| Curd | 3 |
+| Total | 30 |
+
+The selected products required 45 units of full replenishment,
+but the recommendation respected the 30-unit constraint.
+
+The agent acknowledged missing soybean oil sales records
+instead of inventing demand figures.
+
+### Q3. How do you prevent unsupported AI recommendations?
+
+The financial evidence layer validates proposed decisions against
+retrieved inventory evidence, SKU identities, replenishment limits
+and applicable allocation constraints.
+
+Unsupported recommendations are rejected rather than displayed
+as verified business decisions.
+
+### Q4. How does agent self-correction work?
+
+The enhanced implementation supports one bounded correction
+attempt for repairable decision-validation failures.
+
+The corrected proposal must pass the same validation rules.
+Invalid evidence and unsuccessful corrections fail safely.
+
+The correction implementation passed local regression testing.
+Whether correction was triggered in the successful live example
+was not independently established through runtime traces.
+
+### Q5. Is the application production-ready?
+
+This is an AWS-deployed, production-oriented portfolio prototype,
+not a commercially validated retail platform.
+
+Verified milestones:
+
+- 228 automated regression tests passed.
+- CloudFormation stack reached UPDATE_COMPLETE.
+- AgentCore Runtime V7 and its live endpoint reached READY.
+- A constrained 30-unit allocation across five products succeeded.
+
+Known limitations:
+
+- Some natural-language allocation requests can fail validation.
+- A live 17-unit allocation request returned AI_RESPONSE_INCOMPLETE.
+- Candidate evidence can be incomplete or truncated.
+- Recommendations are not guaranteed to be globally optimal.
+- The agent recommends purchases without executing inventory changes.
+
+### Q6. What did you learn from this enhancement?
+
+Agentic AI engineering requires more than connecting an LLM to tools.
+
+Reliable applications require evidence grounding, structured
+decisions, deterministic validation, bounded correction,
+observability, security and transparent failure handling.
+
+Live validation date: December 3, 2026.
+Portfolio release: v1.1.

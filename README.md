@@ -86,6 +86,74 @@ Preferences can personalize answer language and level of detail. Supported prefe
 
 These journeys illustrate why I combined business dashboards with an agent instead of replacing the entire application with chat. The dashboard provides structured navigation, the Copilot provides flexible read access, and the transaction screen provides a separate controlled path for operational changes.
 
+<!-- BEGIN NOVAMIND DECISION INTELLIGENCE V1.1 -->
+## 🧠 Agentic Decision Intelligence — Live AWS Validation
+
+NovaMind goes beyond displaying inventory and sales records. Its retail copilot interprets a natural-language purchasing objective, gathers authorized business evidence via MCP tools, proposes a structured restocking allocation and validates the decision before returning it to the retailer.
+
+### From business question to validated recommendation
+
+```mermaid
+flowchart TD
+    A[Retailer: purchasing objective and unit limit] --> B[Strands Agent and Amazon Bedrock]
+    B --> C[AgentCore Gateway and authorized MCP tools]
+    C --> D[Inventory, reorder levels and recorded sales]
+    D --> B
+    B --> E[Structured product and quantity proposal]
+    E --> F[Deterministic evidence and constraint validation]
+    F -->|Valid| G[Evidence-grounded recommendation]
+    F -->|Repairable proposal error| H[One bounded correction attempt]
+    H --> I[Revalidate with the same safeguards]
+    I -->|Valid| G
+    F -->|Invalid evidence or non-repairable error| J[Safe failure]
+    I -->|Invalid| J
+```
+
+The correction path is implemented in the agent and covered by local tests. It is not an unrestricted retry loop: invalid evidence is rejected rather than repaired, and a corrected proposal must pass the same validation rules.
+
+### Live demonstration — constrained purchasing across five products
+
+**Business challenge:** “I can restock only 30 units today. Analyze my current inventory, recent sales demand and out-of-stock products. Select the five most critical products, distribute the 30 units among them and explain why you prioritized each product. Use actual shop data and do not invent missing information.”
+
+The AWS-deployed AgentCore Runtime V7 returned the following recommendation on **3 December 2026** using the project's demo shop dataset. The user did not specify any product names.
+
+| Product | Existing stock | Reorder level | Recorded sales (14-day window) | Recommended allocation | Stock after hypothetical purchase |
+|---|---:|---:|---|---:|---:|
+| Shaving cream 70 g | 1 | 14 | 19 (6/14 days recorded) | 13 | 14 |
+| Soybean oil 1 L | 0 | 5 | Unavailable (0/14 days recorded) | 5 | 5 |
+| Multigrain bread 400 g | 0 | 8 | 12 (4/14 days recorded) | 5 | 5 |
+| Rava 500 g | 2 | 13 | 19 (5/14 days recorded) | 4 | 6 |
+| Curd 400 g | 2 | 10 | 15 (4/14 days recorded) | 3 | 5 |
+| **Total** | **5** | **50** | — | **30** | **35** |
+
+- **45 units** of suggested replenishment across the five selected products, reduced to the permitted **30 inventory units**.
+- Exactly five products selected; all allocations stayed within their individual suggested replenishment quantities.
+- Both selected out-of-stock products would become available again if the recommendation were followed.
+- Missing soybean oil sales evidence was explicitly identified as unavailable, not invented or treated as zero demand.
+- Demand window: 19 November to 2 December 2026. The UI reported a completed command in 14 seconds for this individual run (not a latency benchmark).
+- Recommendation only: no purchase was executed and no inventory mutation was performed.
+
+![Live AWS AgentCore V7 retail copilot — completed 30-unit restocking recommendation](docs/agentic-decision-live-v7.webp)
+
+### Observed improvement and validation results
+
+| Live scenario | Runtime | Observed outcome |
+|---|---|---|
+| 10 units across named products | V5 | Returned full replenishment reports rather than a constrained allocation |
+| 10 units across named products | V6 | Allocated 7 shaving cream + 3 bread = 10 units; did not explain the exclusion of soybean oil |
+| 30 units across five products | V6 | Failed twice with `AI_RESPONSE_INCOMPLETE` |
+| 30 units across five products | V7 | **Completed: five products and exactly 30 units** |
+| At most 17 units across four products | V7 | Failed with `AI_RESPONSE_INCOMPLETE`; root cause not established |
+
+**Engineering verification:** 228 local regression tests passed (one dependency deprecation warning); CloudFormation stack `UPDATE_COMPLETE`; AgentCore Runtime V7 and DEFAULT endpoint `READY`, with live version 7 verified. The V7 change set updated the runtime code artifact and its corresponding S3 asset permission while preserving the reviewed infrastructure configuration. The live demo screenshot does not establish whether a correction attempt was actually triggered; the bounded correction behavior was verified by local tests.
+
+### Why this is decision intelligence, not just data retrieval
+
+A database query returns stock counts and sales records. NovaMind accepts a business objective and uses those records to propose a purchasing decision, subject to deterministic checks on eligible SKUs, product count, integer quantities, per-product ceilings and the shared allocation constraint. MCP supplies the evidence; the model proposes the decision; Python validates it. A conventional optimization algorithm could also solve the allocation problem: the agentic value here is the natural-language interface, tool-mediated evidence gathering and validated proposal workflow.
+
+**Known limitations:** This is a portfolio implementation, not a production-certified purchasing optimizer. The candidate set can be incomplete or truncated; the selected allocation is not proven globally optimal, and explanations of relative priorities can be improved. Some valid business requests may still return a safe failure, including the observed 17-unit scenario. The current allocation pilot can require an exact feasible target even when the user phrases the quantity as a maximum. General reliability, live correction traces and production-scale performance have not been established. All recommendations require retailer judgment before execution.
+<!-- END NOVAMIND DECISION INTELLIGENCE V1.1 -->
+
 ## Key features
 
 | Feature | Business value | Implementation |
