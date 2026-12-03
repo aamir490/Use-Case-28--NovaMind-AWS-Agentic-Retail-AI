@@ -135,7 +135,7 @@ sequenceDiagram
     participant Queue as Streams -> Publisher -> SQS FIFO
     participant Disp as Dispatcher Lambda
     Owner->>API: Prepare requested inventory change
-    API->>DB: Validate membership; create server-generated proposal
+    API->>DB: Validate membership and create server-generated proposal
     API-->>Owner: Return exact proposal for review
     Owner->>API: Explicitly confirm proposal
     API->>DB: Validate ownership, expiry, status and idempotency
