@@ -154,6 +154,20 @@ A database query returns stock counts and sales records. NovaMind accepts a busi
 **Known limitations:** This is a portfolio implementation, not a production-certified purchasing optimizer. The candidate set can be incomplete or truncated; the selected allocation is not proven globally optimal, and explanations of relative priorities can be improved. Some valid business requests may still return a safe failure, including the observed 17-unit scenario. The current allocation pilot can require an exact feasible target even when the user phrases the quantity as a maximum. General reliability, live correction traces and production-scale performance have not been established. All recommendations require retailer judgment before execution.
 <!-- END NOVAMIND DECISION INTELLIGENCE V1.1 -->
 
+
+### Agentic Decision Intelligence Architecture
+
+<p align="center">
+  <img src="docs/agentic-decision-architecture.webp"
+       alt="NovaMind Agentic Decision Intelligence Architecture"
+       width="800"/>
+</p>
+
+The decision workflow combines LLM-driven reasoning,
+MCP evidence gathering, deterministic validation and
+bounded self-correction to generate evidence-grounded
+business recommendations.
+
 ## Key features
 
 | Feature | Business value | Implementation |
